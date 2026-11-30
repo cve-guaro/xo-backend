@@ -1154,10 +1154,11 @@ process.on('unhandledRejection', (reason) => {
 async function startServer() {
   // Railway Public Networking is mapped specifically to Port 2000 (as shown in dashboard settings)
   const primaryPort = parseInt(process.env.PORT, 10) || 2000;
+  const bindAddress = process.env.SERVER_BIND_ADDRESS || '0.0.0.0';
 
   // 1. Listen on primaryPort with full Socket.IO and WebSocket support
-  server.listen(primaryPort, '0.0.0.0', () => {
-    console.log(`[BOOT] Server listening on primary Port ${primaryPort} (0.0.0.0)`);
+  server.listen(primaryPort, bindAddress, () => {
+    console.log(`[BOOT] Server listening on primary Port ${primaryPort} (${bindAddress})`);
     
     // Ensure critical user schema first, then run full migrations in background
     ensureUserSchema().then(() => {
@@ -1171,8 +1172,8 @@ async function startServer() {
   if (primaryPort !== 2000) {
     try {
       const aux2000 = http.createServer(app);
-      aux2000.listen(2000, '0.0.0.0', () => {
-        console.log('[BOOT] Auxiliary listener active on port 2000 (0.0.0.0)');
+      aux2000.listen(2000, bindAddress, () => {
+        console.log(`[BOOT] Auxiliary listener active on port 2000 (${bindAddress})`);
       }).on('error', () => {});
     } catch (_) {}
   }
