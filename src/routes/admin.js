@@ -6,7 +6,7 @@ const express = require('express');
 const axios = require("axios");
 const crypto = require("crypto");
 const { pool, withTx, redis, invalidateGlobalSettingCache } = require('../db/index');
-const { adminAuth, superAdminAuth } = require('../middleware/Auth');
+const { adminAuth, superAdminAuth, extractBanState } = require('../middleware/Auth');
 const { getChapaBalance } = require('../models/Chapa');
 const { settleWithdrawal } = require('../models/settleWithdrawal');
 const { CHAPA } = require('../env');
@@ -404,7 +404,7 @@ router.post('/giveaway/reset', async (req, res) => {
 router.get('/live-queue-stats', async (req, res) => {
   try {
     const { activeGames, determineRoomByBetAmount, memQueueLen } = require('../socket/game');
-    const { listActiveRooms, getQueueSizes } = require('../games/rps/RPSRoomManager');
+    const { listActiveRooms, getQueueSizes, getRoom } = require('../games/rps/RPSRoomManager');
 
     // 1. XO Games (Tic-Tac-Toe) — 4 platform tiers: 25, 50, 100, 250 ETB
     const xoTiers = [25, 50, 100, 250];
@@ -420,18 +420,27 @@ router.get('/live-queue-stats', async (req, res) => {
         if (xoTierStats[bet]) {
           xoTierStats[bet].liveMatches += 1;
         }
+        const boardArr = Array.isArray(game.board) ? game.board : Array(9).fill('_');
+        const movesCount = boardArr.filter((c) => c === 'X' || c === 'O').length;
         xoActiveList.push({
           matchId,
           gameType: 'xo',
           room: game.room,
           betAmount: bet,
+          pot: bet * 2,
           players: game.players,
           player1: game.players?.X?.userId || game.players?.X,
           player2: game.players?.O?.userId || game.players?.O,
           player1Name: game.players?.X?.username || 'Player X',
           player2Name: game.players?.O?.username || 'Player O',
+          player1Avatar: null,
+          player2Avatar: null,
           status: game.status,
           turn: game.turn,
+          board: boardArr,
+          timers: game.timers || { X: 30, O: 30 },
+          movesCount,
+          maxMoves: 9,
           createdAt: game.createdAt || Date.now()
         });
       }
@@ -463,16 +472,22 @@ router.get('/live-queue-stats', async (req, res) => {
       if (rpsTierStats[stake]) {
         rpsTierStats[stake].liveMatches += 1;
       }
+      const fullRps = typeof getRoom === 'function' ? getRoom(r.roomId) : null;
       rpsActiveList.push({
         matchId: r.roomId,
         gameType: 'rps',
         betAmount: stake,
+        pot: fullRps?.potAmount || stake * 2,
         player1: r.player1,
         player2: r.player2,
         player1Name: 'Player 1',
         player2Name: 'Player 2',
+        player1Avatar: null,
+        player2Avatar: null,
         scoreP1: r.scoreP1 || 0,
         scoreP2: r.scoreP2 || 0,
+        currentRound: fullRps?.currentRound || 1,
+        bestOf: fullRps?.bestOf || 3,
         status: r.status,
         phase: r.phase,
         createdAt: r.createdAt || Date.now()
@@ -538,20 +553,35 @@ router.get('/live-queue-stats', async (req, res) => {
     if (allPlayerIds.size > 0) {
       try {
         const pRes = await pool.query(
-          `SELECT id, username, display_name FROM users WHERE id = ANY($1::uuid[])`,
+          `SELECT id, username, display_name, avatar FROM users WHERE id = ANY($1::uuid[])`,
           [[...allPlayerIds]]
         );
-        const nameMap = {};
+        const userMap = {};
         pRes.rows.forEach(u => {
-          nameMap[u.id] = u.display_name || u.username;
+          userMap[u.id] = {
+            name: u.display_name || u.username,
+            avatar: u.avatar || null,
+          };
         });
         xoActiveList.forEach(g => {
-          if (nameMap[g.player1]) g.player1Name = nameMap[g.player1];
-          if (nameMap[g.player2]) g.player2Name = nameMap[g.player2];
+          if (userMap[g.player1]) {
+            g.player1Name = userMap[g.player1].name;
+            g.player1Avatar = userMap[g.player1].avatar;
+          }
+          if (userMap[g.player2]) {
+            g.player2Name = userMap[g.player2].name;
+            g.player2Avatar = userMap[g.player2].avatar;
+          }
         });
         rpsActiveList.forEach(g => {
-          if (nameMap[g.player1]) g.player1Name = nameMap[g.player1];
-          if (nameMap[g.player2]) g.player2Name = nameMap[g.player2];
+          if (userMap[g.player1]) {
+            g.player1Name = userMap[g.player1].name;
+            g.player1Avatar = userMap[g.player1].avatar;
+          }
+          if (userMap[g.player2]) {
+            g.player2Name = userMap[g.player2].name;
+            g.player2Avatar = userMap[g.player2].avatar;
+          }
         });
       } catch (_) {}
     }
@@ -719,51 +749,291 @@ router.get('/live-queue-stats', async (req, res) => {
 });
 
 // ──────────────────────────────────────────────
+// GET /admin/live-game/:gameType/:matchId
+// Returns full live game board/round state + detailed participant profiles
+// ──────────────────────────────────────────────
+router.get('/live-game/:gameType/:matchId', async (req, res) => {
+  try {
+    const gameType = String(req.params.gameType || 'xo').toLowerCase();
+    const matchId = String(req.params.matchId || '');
+    if (!matchId) return res.status(400).json({ error: 'matchId is required' });
+
+    const fetchUsersMap = async (userIds) => {
+      const uuidList = [...new Set((userIds || []).map(String).filter((id) => /^[0-9a-f-]{36}$/i.test(id)))];
+      if (!uuidList.length) return {};
+      const q = await pool.query(
+        `SELECT u.id, u.username, u.display_name, u.number, u.avatar, u.banned, u.role, u.created_at,
+                COALESCE(w.available_balance, 0) AS available_balance,
+                COALESCE(w.withdrawable_balance, 0) AS withdrawable_balance,
+                COALESCE(w.bonus_balance, 0) AS bonus_balance,
+                (SELECT COUNT(*) FROM games g WHERE (g.player_x = u.id OR g.player_o = u.id) AND g.status = 'completed') AS total_games,
+                (SELECT COUNT(*) FROM games g WHERE g.winner = u.id AND g.status = 'completed') AS total_wins
+         FROM users u
+         LEFT JOIN wallets w ON w.user_id = u.id
+         WHERE u.id = ANY($1::uuid[])`,
+        [uuidList]
+      );
+      const map = {};
+      for (const row of q.rows) {
+        map[String(row.id)] = {
+          id: row.id,
+          username: row.username,
+          display_name: row.display_name || row.username,
+          number: row.number,
+          avatar: row.avatar,
+          banned: Boolean(row.banned),
+          role: row.role,
+          created_at: row.created_at,
+          available_balance: Number(row.available_balance || 0),
+          withdrawable_balance: Number(row.withdrawable_balance || 0),
+          bonus_balance: Number(row.bonus_balance || 0),
+          total_games: Number(row.total_games || 0),
+          total_wins: Number(row.total_wins || 0),
+        };
+      }
+      return map;
+    };
+
+    if (gameType === 'spin') {
+      const { activeSpinRounds } = require('../socket/spinRoom');
+      const r = activeSpinRounds?.get(matchId);
+      if (!r) return res.status(404).json({ error: 'Live spin room not found or already ended' });
+      const rawPlayers = Array.isArray(r.players) ? r.players : [];
+      const pot = rawPlayers.reduce((sum, p) => sum + Number(p.stake || 0), 0);
+      const profileMap = await fetchUsersMap(rawPlayers.filter((p) => !p.isBot).map((p) => p.userId));
+      const players = rawPlayers.map((p, idx) => {
+        const prof = !p.isBot ? profileMap[String(p.userId)] : null;
+        const stake = Number(p.stake || 0);
+        return {
+          userId: p.userId,
+          seatIndex: p.seatIndex ?? idx,
+          isBot: Boolean(p.isBot),
+          username: prof?.username || p.username || `Player ${idx + 1}`,
+          display_name: prof?.display_name || p.username || `Player ${idx + 1}`,
+          avatar: prof?.avatar || null,
+          number: prof?.number || null,
+          available_balance: prof?.available_balance ?? null,
+          total_games: prof?.total_games ?? null,
+          total_wins: prof?.total_wins ?? null,
+          stake,
+          sharePercent: pot > 0 ? Math.round((stake / pot) * 100) : 0,
+        };
+      });
+
+      return res.json({
+        ok: true,
+        game: {
+          matchId,
+          gameType: 'spin',
+          mode: r.mode,
+          roomName: r.roomName || (r.mode === '5_PLAYER' ? '5-Player Spin' : 'Endless Spin'),
+          status: r.status,
+          countdown: Number(r.countdown || 0),
+          pot,
+          prizeAmount: Math.floor(pot * 0.8),
+          feeAmount: pot - Math.floor(pot * 0.8),
+          betAmount: Number(r.betAmount || 0),
+          maxPlayers: Number(r.maxPlayers || 5),
+          playersCount: rawPlayers.length,
+          winnerId: r.winnerId || null,
+          winnerName: r.winnerName || null,
+          createdAt: r.createdAt || Date.now(),
+          players,
+        },
+      });
+    }
+
+    if (gameType === 'rps') {
+      const { getRoom } = require('../games/rps/RPSRoomManager');
+      const g = typeof getRoom === 'function' ? getRoom(matchId) : null;
+      if (!g) return res.status(404).json({ error: 'Live RPS room not found or already ended' });
+      const profileMap = await fetchUsersMap([g.player1Id, g.player2Id]);
+      const p1Prof = profileMap[String(g.player1Id)] || { id: g.player1Id, username: 'Player 1', display_name: 'Player 1' };
+      const p2Prof = profileMap[String(g.player2Id)] || { id: g.player2Id, username: 'Player 2', display_name: 'Player 2' };
+      return res.json({
+        ok: true,
+        game: {
+          matchId,
+          gameType: 'rps',
+          status: g.status,
+          phase: g.phase,
+          betAmount: Number(g.stakeAmount || 0),
+          pot: Number(g.potAmount || (g.stakeAmount || 0) * 2),
+          feeAmount: Number(g.feeAmount || 0),
+          prizeAmount: Number(g.prizeAmount || 0),
+          bestOf: Number(g.bestOf || 3),
+          winsNeeded: Number(g.winsNeeded || 2),
+          currentRound: Number(g.currentRound || 0),
+          scoreP1: Number(g.scoreP1 || 0),
+          scoreP2: Number(g.scoreP2 || 0),
+          p1Locked: Boolean(g.p1Locked),
+          p2Locked: Boolean(g.p2Locked),
+          choiceP1: g.choiceP1 || null,
+          choiceP2: g.choiceP2 || null,
+          rounds: Array.isArray(g.rounds) ? g.rounds : [],
+          createdAt: g.createdAt || Date.now(),
+          startedAt: g.startedAt || null,
+          players: [
+            { slot: 'P1', ...p1Prof, locked: Boolean(g.p1Locked), score: Number(g.scoreP1 || 0) },
+            { slot: 'P2', ...p2Prof, locked: Boolean(g.p2Locked), score: Number(g.scoreP2 || 0) },
+          ],
+        },
+      });
+    }
+
+    // Default: XO live game
+    const { activeGames, calculatePrize } = require('../socket/game');
+    const game = activeGames?.get(matchId);
+    let moves = [];
+    try {
+      const mRes = await pool.query(
+        `SELECT player, cell, created_at FROM moves WHERE game_id = $1::uuid ORDER BY created_at ASC`,
+        [matchId]
+      );
+      moves = mRes.rows || [];
+    } catch (_) {}
+
+    if (game) {
+      const pxId = game.players?.X?.userId || game.players?.X;
+      const poId = game.players?.O?.userId || game.players?.O;
+      const profileMap = await fetchUsersMap([pxId, poId]);
+      const pxProf = profileMap[String(pxId)] || { id: pxId, username: 'Player X', display_name: 'Player X' };
+      const poProf = profileMap[String(poId)] || { id: poId, username: 'Player O', display_name: 'Player O' };
+      const bet = Number(game.betAmount || 0);
+      const calc = typeof calculatePrize === 'function' ? calculatePrize(bet) : { pot: bet * 2, totalPot: bet * 2, prize: Math.floor(bet * 2 * 0.9) };
+      const pot = Number(calc.totalPot || calc.pot || bet * 2);
+
+      return res.json({
+        ok: true,
+        game: {
+          matchId,
+          gameType: 'xo',
+          status: game.status || 'ongoing',
+          room: game.room || 1,
+          betAmount: bet,
+          pot,
+          prizeAmount: Number(calc.prize || Math.floor(pot * 0.9)),
+          feeAmount: Math.max(0, pot - Number(calc.prize || Math.floor(pot * 0.9))),
+          board: Array.isArray(game.board) ? game.board : Array(9).fill('_'),
+          turn: game.turn || 'X',
+          timers: game.timers || { X: 30, O: 30 },
+          moves,
+          lastMoveTime: game.lastMoveTime || null,
+          createdAt: game.createdAt || Date.now(),
+          players: [
+            { slot: 'X', ...pxProf, timer: game.timers?.X ?? 30 },
+            { slot: 'O', ...poProf, timer: game.timers?.O ?? 30 },
+          ],
+        },
+      });
+    }
+
+    // DB fallback if XO game just ended/is closing
+    const dbRes = await pool.query(`SELECT * FROM games WHERE id = $1::uuid LIMIT 1`, [matchId]).catch(() => ({ rows: [] }));
+    const dbRow = dbRes.rows?.[0];
+    if (!dbRow) return res.status(404).json({ error: 'Live game not found or already finished' });
+
+    const profileMap = await fetchUsersMap([dbRow.player_x, dbRow.player_o]);
+    return res.json({
+      ok: true,
+      game: {
+        matchId,
+        gameType: 'xo',
+        status: dbRow.status,
+        room: dbRow.room || 1,
+        betAmount: Number(dbRow.bet_amount || 0),
+        pot: Number(dbRow.bet_amount || 0) * 2,
+        prizeAmount: Number(dbRow.prize_amount || 0),
+        board: Array(9).fill('_'),
+        turn: null,
+        timers: { X: 0, O: 0 },
+        moves,
+        createdAt: dbRow.created_at,
+        players: [
+          { slot: 'X', ...(profileMap[String(dbRow.player_x)] || { id: dbRow.player_x, username: 'Player X' }) },
+          { slot: 'O', ...(profileMap[String(dbRow.player_o)] || { id: dbRow.player_o, username: 'Player O' }) },
+        ],
+      },
+    });
+  } catch (err) {
+    console.error('[ADMIN] /live-game/:type/:id error', err);
+    return res.status(500).json({ error: 'Failed to load live game details' });
+  }
+});
+
+// ──────────────────────────────────────────────
 // POST /admin/game/force-cancel
 // Admin can force-cancel and refund an active game
 // ──────────────────────────────────────────────
 router.post('/game/force-cancel', async (req, res) => {
   try {
-    const { matchId, gameType, reason } = req.body || {};
+    const { matchId: rawMatchId, roomId, gameType, reason } = req.body || {};
+    const matchId = rawMatchId || roomId;
     if (!matchId) return res.status(400).json({ error: 'matchId is required' });
 
     await logAdminAction(req.user.id, 'admin_force_cancel_game', null, { matchId, gameType, reason });
+    const io = req.app.get('io') || global.io;
 
     if (gameType === 'spin') {
       const { activeSpinRounds, cancelRound } = require('../socket/spinRoom');
       const r = activeSpinRounds?.get(matchId);
       if (r) {
-        const io = req.app.get('io') || global.io;
         if (typeof cancelRound === 'function' && io) {
-          cancelRound(io, r);
+          await cancelRound(io, r, true);
         }
-        return res.json({ ok: true, message: `Spin room ${matchId} cancelled and refunded.` });
+        return res.json({ ok: true, success: true, message: `Spin room ${matchId} cancelled and refunded.` });
       }
     } else if (gameType === 'rps') {
       const { getRoom, cleanupRoom } = require('../games/rps/RPSRoomManager');
-      const { refundBothPlayers } = require('../games/rps/rpsSocketHandler');
+      const { refundBothPlayers, clearRoomTimer, clearRpsInGameLocks } = require('../games/rps/rpsSocketHandler');
       const game = getRoom(matchId);
       if (game) {
-        if (typeof refundBothPlayers === 'function') {
+        if (typeof clearRoomTimer === 'function') {
+          clearRoomTimer(matchId);
+          if (game.player1Id) clearRoomTimer(`dc_${matchId}_${game.player1Id}`);
+          if (game.player2Id) clearRoomTimer(`dc_${matchId}_${game.player2Id}`);
+        }
+        if (game.bucketP1 && game.bucketP2 && typeof refundBothPlayers === 'function') {
           await refundBothPlayers(game);
         }
+        if (typeof clearRpsInGameLocks === 'function') {
+          await clearRpsInGameLocks(game);
+        }
         cleanupRoom(matchId);
-        const io = req.app.get('io') || global.io;
-        if (io) io.to(`rps:${matchId}`).emit('rps:match_cancelled', { reason: reason || 'Admin cancelled match' });
-        return res.json({ ok: true, message: `RPS match ${matchId} cancelled and refunded.` });
+        await pool.query(
+          `UPDATE rps_games SET status = 'cancelled', finished_at = NOW() WHERE room_id = $1`,
+          [matchId]
+        ).catch(() => {});
+        const cancelPayload = { roomId: matchId, reason: reason || 'Admin cancelled match' };
+        if (io) {
+          io.to(`rps:${matchId}`).emit('rps:match_cancelled', cancelPayload);
+          if (game.player1Id) io.to(`user:${game.player1Id}`).emit('rps:match_cancelled', cancelPayload);
+          if (game.player2Id) io.to(`user:${game.player2Id}`).emit('rps:match_cancelled', cancelPayload);
+        }
+        return res.json({ ok: true, success: true, message: `RPS match ${matchId} cancelled and refunded.` });
       }
     } else {
       // XO game
       const { activeGames } = require('../socket/game');
       const game = activeGames?.get(matchId);
       if (game) {
+        if (io) {
+          io.to(matchId).emit('game_stuck_cleanup', {
+            matchId,
+            message: reason || 'Match cancelled and refunded by administrator.',
+          });
+        }
+        await finishAndPayout(matchId, 'refund', null, 0).catch(async () => {
+          await pool.query(`UPDATE games SET status = 'refund', finished_at = NOW() WHERE id = $1::uuid`, [matchId]).catch(() => {});
+        });
+        if (game.players?.X) await redis.del(`in_game:${game.players.X}`).catch(() => {});
+        if (game.players?.O) await redis.del(`in_game:${game.players.O}`).catch(() => {});
         activeGames.delete(matchId);
-        await pool.query(`UPDATE games SET status = 'refund', finished_at = NOW() WHERE id = $1::uuid`, [matchId]).catch(() => {});
-        return res.json({ ok: true, message: `XO match ${matchId} cancelled and marked for refund.` });
+        return res.json({ ok: true, success: true, message: `XO match ${matchId} cancelled and refunded.` });
       }
     }
 
-    return res.json({ ok: true, message: `Game ${matchId} cancelled.` });
+    return res.json({ ok: true, success: true, message: `Game ${matchId} cancelled.` });
   } catch (err) {
     console.error('[ADMIN] /game/force-cancel error', err);
     return res.status(500).json({ error: 'Failed to cancel game' });
@@ -777,7 +1047,7 @@ router.post('/game/force-cancel', async (req, res) => {
 router.get('/stats', async (req, res) => {
   try {
     const [usersRes, gamesRes, pendingRes, revenueRes, payoutsRes, giveawayRes, walletSumRes] = await Promise.all([
-      pool.query(`SELECT COUNT(*) AS total_users FROM users WHERE banned = false`),
+      pool.query(`SELECT COUNT(*) AS total_users FROM users WHERE banned = false AND COALESCE(is_bot, false) = false AND username NOT LIKE 'BOT_%'`),
       pool.query(`SELECT COUNT(*) AS active_games FROM games WHERE status IN ('live', 'starting', 'ongoing')`),
       pool.query(`SELECT COUNT(*) AS pending_withdrawals, COALESCE(SUM(amount), 0) AS pending_amount
                   FROM wallet_transactions WHERE tx_type = 'WITHDRAW_REQUEST' AND status = 'PENDING'`),
@@ -854,8 +1124,8 @@ router.get('/dashboard-data', async (req, res) => {
 
     // ─── Fixed Promise.all with correct destructuring ───
     const [usersRes, revenueRes, payoutsRes, pendingRes, metricsRes, graphRes, earningsRes, activeGamesRes, failedWdRes, newUserGraphRes] = await Promise.all([
-      // [0] Total users
-      pool.query(`SELECT COUNT(*) AS total_users FROM users WHERE banned = false`),
+      // [0] Total real users (exclude bots)
+      pool.query(`SELECT COUNT(*) AS total_users FROM users WHERE banned = false AND COALESCE(is_bot, false) = false AND username NOT LIKE 'BOT_%'`),
       // [1] Total completed deposits (money that came in via Chapa)
       pool.query(`SELECT COALESCE(SUM(amount), 0) AS total_revenue
                   FROM wallet_transactions WHERE tx_type = 'DEPOSIT' AND status = 'COMPLETED'`),
@@ -916,18 +1186,39 @@ router.get('/dashboard-data', async (req, res) => {
           ) AS date
         ),
         active AS (
-          SELECT date_trunc('${trunc}', g.created_at) AS d, player_id
-          FROM games g
-          CROSS JOIN LATERAL (VALUES (g.player_x),(g.player_o)) AS t(player_id)
-          WHERE g.created_at >= NOW() - interval '${interval}'
-            AND player_id IS NOT NULL
+          SELECT act.d, act.player_id
+          FROM (
+            SELECT date_trunc('${trunc}', g.created_at) AS d, t.player_id
+            FROM games g
+            CROSS JOIN LATERAL (VALUES (g.player_x),(g.player_o)) AS t(player_id)
+            WHERE g.created_at >= NOW() - interval '${interval}'
+              AND t.player_id IS NOT NULL
+            UNION ALL
+            SELECT date_trunc('${trunc}', r.created_at) AS d, tr.player_id
+            FROM rps_games r
+            CROSS JOIN LATERAL (VALUES (r.player_1),(r.player_2)) AS tr(player_id)
+            WHERE r.created_at >= NOW() - interval '${interval}'
+              AND tr.player_id IS NOT NULL
+            UNION ALL
+            SELECT date_trunc('${trunc}', sb.created_at) AS d, sb.user_id AS player_id
+            FROM spin_bets sb
+            WHERE sb.created_at >= NOW() - interval '${interval}'
+              AND COALESCE(sb.is_bot, false) = false
+              AND sb.user_id IS NOT NULL
+          ) act
+          JOIN users au ON au.id = act.player_id
+          WHERE COALESCE(au.is_bot, false) = false
+            AND au.username NOT LIKE 'BOT_%'
         )
         SELECT
           to_char(points.date, '${format}') as label,
           COUNT(DISTINCT u.id) as count,
           COUNT(DISTINCT a.player_id) as dau
         FROM points
-        LEFT JOIN users u ON date_trunc('${trunc}', u.created_at) = points.date
+        LEFT JOIN users u
+          ON date_trunc('${trunc}', u.created_at) = points.date
+         AND COALESCE(u.is_bot, false) = false
+         AND u.username NOT LIKE 'BOT_%'
         LEFT JOIN active a ON a.d = points.date
         GROUP BY points.date
         ORDER BY points.date ASC
@@ -943,7 +1234,10 @@ router.get('/dashboard-data', async (req, res) => {
 
     let realChapaBalance = revenue - payouts;
     try {
-      const chapaBalances = await getChapaBalance(CHAPA.secret);
+      const chapaBalances = await Promise.race([
+        getChapaBalance(CHAPA.secret),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Chapa balance timeout')), 2500)),
+      ]);
       if (chapaBalances && chapaBalances.data && Array.isArray(chapaBalances.data)) {
         const etbBalance = chapaBalances.data.find((b) => b.currency === 'ETB') || chapaBalances.data[0];
         if (etbBalance) {
@@ -1076,11 +1370,13 @@ router.get('/metrics/recent', async (req, res) => {
 // ──────────────────────────────────────────────
 router.get('/metrics/daily-trends', async (req, res) => {
   try {
-    // 1. Daily User Registrations
+    // 1. Daily Real User Registrations (exclude bots)
     const usersTrend = await pool.query(`
       SELECT DATE_TRUNC('day', created_at) as date, COUNT(*) as count
       FROM users
       WHERE created_at > now() - interval '14 days'
+        AND COALESCE(is_bot, false) = false
+        AND username NOT LIKE 'BOT_%'
       GROUP BY 1 ORDER BY 1 ASC
     `);
 
@@ -1202,7 +1498,8 @@ router.get('/users', async (req, res) => {
 
     const query = `
       SELECT u.id, u.number, u.username, u.display_name, u.avatar,
-             u.role, u.banned, u.room_1_wins, u.r1_10_wins, u.r1_15_wins, u.r1_25_wins, u.r1_50_wins, u.r1_99_wins,
+             u.role, u.banned, u.raw_user_meta_data,
+             u.room_1_wins, u.r1_10_wins, u.r1_15_wins, u.r1_25_wins, u.r1_50_wins, u.r1_99_wins,
              u.r2_100_wins, u.r3_1000_wins, u.created_at,
              COALESCE(w.available_balance, 0)    AS available_balance,
              COALESCE(w.withdrawable_balance, 0) AS withdrawable_balance,
@@ -1225,12 +1522,20 @@ router.get('/users', async (req, res) => {
     `;
     const countRes = await pool.query(countQuery, queryParams);
 
-    const formattedUsers = rows.map(u => ({
-      ...u,
-      available_balance: Number(u.available_balance || 0),
-      withdrawable_balance: Number(u.withdrawable_balance || 0),
-      bonus_balance: Number(u.bonus_balance || 0)
-    }));
+    const formattedUsers = rows.map(u => {
+      const banState = extractBanState(u);
+      const { raw_user_meta_data, ...safeUser } = u;
+      return {
+        ...safeUser,
+        banned: banState.banned,
+        ban_type: banState.ban_type,
+        banned_until: banState.banned_until,
+        ban_reason: banState.ban_reason,
+        available_balance: Number(u.available_balance || 0),
+        withdrawable_balance: Number(u.withdrawable_balance || 0),
+        bonus_balance: Number(u.bonus_balance || 0)
+      };
+    });
 
     return res.json({ 
       users: formattedUsers, 
@@ -1252,7 +1557,8 @@ router.get('/users/:id', async (req, res) => {
   try {
     const { rows } = await pool.query(`
       SELECT u.id, u.number, u.username, u.display_name, u.avatar,
-             u.role, u.banned, u.room_1_wins, u.r1_10_wins, u.r1_15_wins, u.r1_25_wins, u.r1_50_wins, u.r1_99_wins,
+             u.role, u.banned, u.raw_user_meta_data,
+             u.room_1_wins, u.r1_10_wins, u.r1_15_wins, u.r1_25_wins, u.r1_50_wins, u.r1_99_wins,
              u.r2_100_wins, u.r3_1000_wins, u.created_at,
              COALESCE(u.raw_user_meta_data->'accomplishments', '[]'::jsonb) AS accomplishments,
              COALESCE(w.available_balance, 0)    AS available_balance,
@@ -1267,6 +1573,8 @@ router.get('/users/:id', async (req, res) => {
 
     if (!rows.length) return res.status(404).json({ error: 'User not found' });
     const user = rows[0];
+    const banState = extractBanState(user);
+    const { raw_user_meta_data, ...safeUser } = user;
 
     // Calculate admin_edit_balance from bonus_logs
     const { rows: adminEdits } = await pool.query(
@@ -1280,7 +1588,11 @@ router.get('/users/:id', async (req, res) => {
     );
 
     return res.json({
-      ...user,
+      ...safeUser,
+      banned: banState.banned,
+      ban_type: banState.ban_type,
+      banned_until: banState.banned_until,
+      ban_reason: banState.ban_reason,
       available_balance: Number(user.available_balance || 0),
       withdrawable_balance: Number(user.withdrawable_balance || 0),
       bonus_balance: Number(user.bonus_balance || 0),
@@ -1393,20 +1705,123 @@ router.patch('/users/:id/balance', superAdminAuth, async (req, res) => {
 
 // ──────────────────────────────────────────────
 // PATCH /admin/users/:id/ban
-// Body: { banned: true|false }
+// Body: { banned: true|false, banType?: 'temporary'|'permanent', durationHours?: number, bannedUntil?: string, reason?: string }
 // ──────────────────────────────────────────────
 router.patch('/users/:id/ban', async (req, res) => {
   try {
-    const banned = req.body.banned === true;
-    const { rows } = await pool.query(
-      `UPDATE users SET banned = $1 WHERE id = $2 RETURNING id, number, username, banned`,
-      [banned, req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'User not found' });
+    const banned = req.body?.banned === true;
+    const targetId = req.params.id;
+    let rows;
+    let banState;
 
-    await logAdminAction(req.user.id, banned ? 'banned_user' : 'unbanned_user', req.params.id, {});
+    if (banned) {
+      const banType = req.body?.banType === 'temporary' ? 'temporary' : 'permanent';
+      let bannedUntilIso = null;
+      if (banType === 'temporary') {
+        if (req.body?.bannedUntil) {
+          const parsedUntil = new Date(req.body.bannedUntil);
+          if (!Number.isNaN(parsedUntil.getTime()) && parsedUntil.getTime() > Date.now()) {
+            bannedUntilIso = parsedUntil.toISOString();
+          }
+        }
+        if (!bannedUntilIso) {
+          const hours = Math.max(1, Number(req.body?.durationHours || 24));
+          bannedUntilIso = new Date(Date.now() + hours * 3600_000).toISOString();
+        }
+      }
+      const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 300)
+        : null;
 
-    return res.json({ ok: true, user: rows[0] });
+      const banMeta = {
+        type: banType,
+        until: bannedUntilIso,
+        reason,
+        bannedAt: new Date().toISOString(),
+        bannedBy: req.user.id,
+      };
+
+      const q = await pool.query(
+        `UPDATE users
+         SET banned = true,
+             raw_user_meta_data = jsonb_set(COALESCE(raw_user_meta_data, '{}'::jsonb), '{ban}', $1::jsonb)
+         WHERE id = $2
+         RETURNING id, number, username, banned, raw_user_meta_data`,
+        [JSON.stringify(banMeta), targetId]
+      );
+      rows = q.rows;
+      if (!rows.length) return res.status(404).json({ error: 'User not found' });
+      banState = extractBanState(rows[0]);
+
+      // Notify user in their Notification Box
+      const notifTitle = banType === 'temporary'
+        ? 'Account Temporarily Banned by Admin'
+        : 'Account Permanently Banned by Admin';
+      const untilText = bannedUntilIso
+        ? ` until ${new Date(bannedUntilIso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
+        : '';
+      const reasonText = reason ? ` Reason: ${reason}.` : '';
+      const notifMsg = banType === 'temporary'
+        ? `Your account has been temporarily banned by an administrator${untilText}. You cannot access deposits, withdrawals, profile edits, or play any games during this restriction.${reasonText} Contact Telegram support for assistance.`
+        : `Your account has been permanently banned by an administrator. You cannot access deposits, withdrawals, profile edits, or play any games.${reasonText} Contact Telegram support for assistance.`;
+
+      await pool.query(
+        `INSERT INTO notifications (user_id, type, title, message, meta)
+         VALUES ($1, 'account_banned', $2, $3, $4::jsonb)`,
+        [targetId, notifTitle, notifMsg, JSON.stringify({ ...banMeta, support_url: 'https://t.me/xoethiopia1' })]
+      ).catch(err => console.warn('[ADMIN_BAN] Notification insert failed:', err.message));
+
+      // Remove from RPS queue if waiting
+      try {
+        const { dequeue } = require('../games/rps/RPSRoomManager');
+        if (typeof dequeue === 'function') dequeue(targetId);
+      } catch {}
+
+      await logAdminAction(req.user.id, 'banned_user', targetId, { banType, bannedUntil: bannedUntilIso, reason });
+    } else {
+      const q = await pool.query(
+        `UPDATE users
+         SET banned = false,
+             raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) - 'ban'
+         WHERE id = $1
+         RETURNING id, number, username, banned, raw_user_meta_data`,
+        [targetId]
+      );
+      rows = q.rows;
+      if (!rows.length) return res.status(404).json({ error: 'User not found' });
+      banState = extractBanState(rows[0]);
+
+      await pool.query(
+        `INSERT INTO notifications (user_id, type, title, message, meta)
+         VALUES ($1, 'account_unbanned', 'Account Access Restored', 'Your account restriction has been lifted by an administrator. You can now access wallet features and play games again.', '{}'::jsonb)`,
+        [targetId]
+      ).catch(err => console.warn('[ADMIN_UNBAN] Notification insert failed:', err.message));
+
+      await logAdminAction(req.user.id, 'unbanned_user', targetId, {});
+    }
+
+    // Push real-time state refresh to user sessions
+    try {
+      emitToUserEvent(targetId, 'account_ban_updated', {
+        banned: banState.banned,
+        ban_type: banState.ban_type,
+        banned_until: banState.banned_until,
+        ban_reason: banState.ban_reason,
+      });
+      emitToUserEvent(targetId, 'balance_update', { trigger: 'ban_updated' });
+    } catch {}
+
+    const { raw_user_meta_data, ...safeUser } = rows[0];
+    return res.json({
+      ok: true,
+      user: {
+        ...safeUser,
+        banned: banState.banned,
+        ban_type: banState.ban_type,
+        banned_until: banState.banned_until,
+        ban_reason: banState.ban_reason,
+      },
+    });
   } catch (err) {
     console.error('[ADMIN] /users/:id/ban error', err);
     return res.status(500).json({ error: 'Failed to update ban status' });
@@ -1538,7 +1953,7 @@ router.get('/users/:id/360', async (req, res) => {
 
     // 1) User profile
     const userRes = await pool.query(
-      `SELECT id, username, number, role, banned, created_at, display_name, avatar,
+      `SELECT id, username, number, role, banned, raw_user_meta_data, created_at, display_name, avatar,
               COALESCE(r1_10_wins, 0) as r1_10_wins, COALESCE(r1_15_wins, 0) as r1_15_wins,
               COALESCE(r1_25_wins, 0) as r1_25_wins,
               COALESCE(r1_50_wins, 0) as r1_50_wins, COALESCE(r1_99_wins, 0) as r1_99_wins,
@@ -1546,7 +1961,16 @@ router.get('/users/:id/360', async (req, res) => {
        FROM users WHERE id = $1`, [userId]
     );
     if (!userRes.rows.length) return res.status(404).json({ error: 'User not found' });
-    const user = userRes.rows[0];
+    const rawUserRow = userRes.rows[0];
+    const banState = extractBanState(rawUserRow);
+    const { raw_user_meta_data, ...safeUserRow } = rawUserRow;
+    const user = {
+      ...safeUserRow,
+      banned: banState.banned,
+      ban_type: banState.ban_type,
+      banned_until: banState.banned_until,
+      ban_reason: banState.ban_reason,
+    };
 
     // 2) Wallet (safe)
     let wallet = { available: 0, withdrawable: 0, bonus: 0 };
@@ -2506,6 +2930,55 @@ router.get('/promotion-links/:id/claims', async (req, res) => {
 });
 
 // ──────────────────────────────────────────────
+// Provider & Infrastructure Health Probes
+// ──────────────────────────────────────────────
+router.get('/health/:service', async (req, res) => {
+  const service = String(req.params.service || '').toLowerCase();
+  const startedAt = Date.now();
+  try {
+    if (service === 'supabase' || service === 'postgres' || service === 'db') {
+      await pool.query('SELECT 1');
+      return res.json({ ok: true, service, status: 'healthy', latencyMs: Date.now() - startedAt });
+    }
+    if (service === 'redis') {
+      try {
+        await redis.ping();
+        return res.json({ ok: true, service, status: 'healthy', latencyMs: Date.now() - startedAt });
+      } catch (e) {
+        return res.status(503).json({ ok: false, service, status: 'degraded', error: e.message });
+      }
+    }
+    if (service === 'chapa') {
+      const hasSecret = Boolean(CHAPA?.secret);
+      if (!hasSecret) {
+        return res.status(503).json({ ok: false, service, status: 'degraded', error: 'CHAPA secret not configured' });
+      }
+      try {
+        await Promise.race([
+          getChapaBalance(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('Chapa timeout')), 2500)),
+        ]);
+        return res.json({ ok: true, service, status: 'healthy', latencyMs: Date.now() - startedAt });
+      } catch (e) {
+        return res.status(503).json({ ok: false, service, status: 'degraded', error: e.message });
+      }
+    }
+    if (service === 'sms') {
+      const configured = Boolean(process.env.GEEZSMS_TOKEN || process.env.SMS_API_KEY || process.env.TELEGRAM_BOT_TOKEN);
+      return res.json({
+        ok: true,
+        service,
+        status: configured ? 'healthy' : 'configured',
+        latencyMs: Date.now() - startedAt,
+      });
+    }
+    return res.status(404).json({ ok: false, error: 'Unknown health probe service' });
+  } catch (err) {
+    return res.status(500).json({ ok: false, service, status: 'degraded', error: err.message });
+  }
+});
+
+// ──────────────────────────────────────────────
 // Maintenance & Feature Settings
 // ──────────────────────────────────────────────
 router.post('/maintenance/verify-gate', async (req, res) => {
@@ -3000,12 +3473,23 @@ router.get('/metrics/live', async (req, res) => {
         WHERE tx_type IN ('WITHDRAW_SETTLED', 'WITHDRAW_REQUEST') AND status = 'COMPLETED'
         AND created_at >= CURRENT_DATE
       `),
-      // [4] Daily active users (played at least 1 game today)
+      // [4] Daily active real users (played at least 1 XO, RPS, or Spin game today; exclude bots)
       pool.query(`
         SELECT COUNT(DISTINCT u.id) as count
-        FROM games g
-        JOIN users u ON u.id = g.player_x OR u.id = g.player_o
-        WHERE g.created_at >= CURRENT_DATE
+        FROM (
+          SELECT g.player_x AS uid FROM games g WHERE g.created_at >= CURRENT_DATE AND g.player_x IS NOT NULL
+          UNION ALL
+          SELECT g.player_o AS uid FROM games g WHERE g.created_at >= CURRENT_DATE AND g.player_o IS NOT NULL
+          UNION ALL
+          SELECT r.player_1 AS uid FROM rps_games r WHERE r.created_at >= CURRENT_DATE AND r.player_1 IS NOT NULL
+          UNION ALL
+          SELECT r.player_2 AS uid FROM rps_games r WHERE r.created_at >= CURRENT_DATE AND r.player_2 IS NOT NULL
+          UNION ALL
+          SELECT sb.user_id AS uid FROM spin_bets sb WHERE sb.created_at >= CURRENT_DATE AND COALESCE(sb.is_bot, false) = false AND sb.user_id IS NOT NULL
+        ) act
+        JOIN users u ON u.id = act.uid
+        WHERE COALESCE(u.is_bot, false) = false
+          AND u.username NOT LIKE 'BOT_%'
       `),
       // [5] Gross Gaming Revenue today (10% default, 20% for 10 Birr)
       pool.query(`
@@ -4360,6 +4844,8 @@ router.get('/dau-list', async (req, res) => {
       FROM user_entries ue
       JOIN users u ON u.id = ue.user_id
       WHERE ue.created_at >= CURRENT_DATE
+        AND COALESCE(u.is_bot, false) = false
+        AND u.username NOT LIKE 'BOT_%'
       GROUP BY u.id, u.username, u.number, u.avatar
       ORDER BY u.id, last_seen DESC
     `);

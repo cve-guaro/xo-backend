@@ -1,7 +1,7 @@
 // user.routes.js
 const express = require('express');
 const { pool, getGlobalSetting } = require('../db/index');
-const { auth } = require('./../middleware/Auth');
+const { auth, extractBanState } = require('./../middleware/Auth');
 const { redeemPromoCode } = require('../models/payments.service');
 
 const router = express.Router();
@@ -158,6 +158,15 @@ router.get('/me', auth, async (req, res) => {
     }
 
     let user = rows[0];
+    let banState = extractBanState(user);
+    if (banState.expired) {
+      await pool.query(
+        `UPDATE users SET banned = false, raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) - 'ban' WHERE id = $1::uuid`,
+        [userId]
+      ).catch(() => {});
+      user.banned = false;
+      banState = { banned: false, expired: false, ban_type: null, banned_until: null, ban_reason: null, banned_at: null };
+    }
 
     // Auto-heal missing welcome bonus if never claimed and welcome bonus is active
     if (Number(user.claimed_giveaway_version || 0) < 1) {
@@ -206,7 +215,10 @@ router.get('/me', auth, async (req, res) => {
       r1_99_wins: Number(user.r1_99_wins || 0),
       r2_100_wins: Number(user.r2_100_wins || 0),
       r3_1000_wins: Number(user.r3_1000_wins || 0),
-      banned: user.banned || false,
+      banned: banState.banned,
+      ban_type: banState.ban_type,
+      banned_until: banState.banned_until,
+      ban_reason: banState.ban_reason,
       created_at: user.created_at,
       claimed_giveaway_version: Number(user.claimed_giveaway_version || 0),
       accomplishments,

@@ -14,6 +14,7 @@ const { debitWager, creditWinnings, refundWager, calculateSpinPrize } = require(
 const { scheduleBotFill, getBot } = require("./spinBot");
 const { createRealHouseScheduler } = require("./spinHouseScheduler");
 const { getUserActiveGame, registerActiveGameProviders } = require("../services/activeGameService");
+const { getUserBanState } = require("../middleware/Auth");
 const {
   cleanupSpinRoundInteractions,
   createSpinInvite,
@@ -630,9 +631,10 @@ async function finalizeSpinRematch(io, originalRoundId) {
   if (originalRound) cleanupRound(originalRound);
 }
 
-// ── Cancel round (not enough players) ──────────────────────────────────────
-async function cancelRound(io, round) {
-  if (round.status !== "waiting") return;
+// ── Cancel round (not enough players or admin force-cancel) ────────────────
+async function cancelRound(io, round, force = false) {
+  if (!round || INACTIVE_SPIN_STATUSES.has(round.status)) return;
+  if (!force && round.status !== "waiting") return;
 
   round.status = "cancelled";
   if (round.countdownInterval) {
@@ -957,7 +959,7 @@ function setupSpinSocket(io) {
     // ── spin:join ──────────────────────────────────────────────────────
     socket.on("spin:join", async (data, ack) => {
       try {
-        const { mode, token, stake } = data || {};
+        const { mode, token, stake, roundId: requestedRoundId } = data || {};
         if (!token || !mode) {
           return ack?.({ ok: false, error: "Missing mode or token" });
         }
@@ -974,6 +976,17 @@ function setupSpinSocket(io) {
         if (!rawUserId) return ack?.({ ok: false, error: "AUTH_FAILED" });
         const userId = String(rawUserId);
         ensureSocketUserRoom(socket, userId);
+
+        // Check ban status before joining or staking
+        const banState = await getUserBanState(userId);
+        if (banState.banned) {
+          return ack?.({
+            ok: false,
+            error: "ACCOUNT_BANNED",
+            ban_type: banState.ban_type,
+            banned_until: banState.banned_until,
+          });
+        }
 
         // Check if Spin game is globally enabled
         const isEnabled = await getGlobalSetting("spin_game_enabled", true);
@@ -1054,8 +1067,17 @@ function setupSpinSocket(io) {
         }
         const user = userRes.rows[0];
 
-        // Find or create a waiting round
-        let round = findWaitingRound(config.id);
+        // Find invited round first if provided, otherwise waiting round
+        let round = null;
+        if (requestedRoundId) {
+          const invitedRound = activeSpinRounds.get(String(requestedRoundId));
+          if (invitedRound && invitedRound.configId === config.id && invitedRound.status === "waiting") {
+            round = invitedRound;
+          }
+        }
+        if (!round) {
+          round = findWaitingRound(config.id);
+        }
         if (!round) {
           round = createRound(config);
           
@@ -1208,6 +1230,10 @@ function setupSpinSocket(io) {
         try { decoded = verifyToken(token); } catch { return ack?.({ ok: false, error: "AUTH_FAILED" }); }
 
         const userId = decoded.sub || decoded.userId || decoded.id;
+        const stakeBan = await getUserBanState(userId);
+        if (stakeBan.banned) {
+          return ack?.({ ok: false, error: "ACCOUNT_BANNED" });
+        }
         let roundId = clientRoundId || socket.data?.spinRoundId;
         if (!roundId && playerToRound.has(userId)) {
           roundId = playerToRound.get(userId);
@@ -1663,6 +1689,10 @@ function setupSpinSocket(io) {
         const authUser = resolveSocketAuthUser(socket, data);
         if (!authUser) return ack?.({ ok: false, error: "AUTH_FAILED", message: "Authentication failed" });
         const { userId: senderId, decoded } = authUser;
+        const senderBan = await getUserBanState(senderId);
+        if (senderBan.banned) {
+          return ack?.({ ok: false, error: "ACCOUNT_BANNED", message: "Your account is banned." });
+        }
 
         const { targetUserId, mode, entryAmount, roundId } = data || {};
         if (!targetUserId) return ack?.({ ok: false, error: "MISSING_TARGET", message: "Target user is required" });
@@ -1737,6 +1767,12 @@ function setupSpinSocket(io) {
         const isAccepted = forcedAccepted !== null ? forcedAccepted : data?.accepted;
         if (typeof isAccepted !== "boolean") {
           return ack?.({ ok: false, error: "INVALID_ACCEPTED", message: "accepted boolean is required" });
+        }
+        if (isAccepted) {
+          const responderBan = await getUserBanState(responderId);
+          if (responderBan.banned) {
+            return ack?.({ ok: false, error: "ACCOUNT_BANNED", message: "Your account is banned." });
+          }
         }
 
         // Legacy spin:invite_accept / spin:invite_decline pass inviter ID in targetUserId

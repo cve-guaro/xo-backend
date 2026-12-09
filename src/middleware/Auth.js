@@ -165,4 +165,98 @@ async function auth(req, res, next) {
    });
  }
 
-module.exports = { auth, adminAuth, superAdminAuth, getLiveUserRole, invalidateUserRoleCache };
+/**
+ * Extract structured temporary/permanent ban state from a users row (reads raw_user_meta_data.ban safely even without extra columns).
+ */
+function extractBanState(row) {
+  if (!row || row.banned !== true) {
+    return { banned: false, expired: false, ban_type: null, banned_until: null, ban_reason: null, banned_at: null };
+  }
+  let meta = row.raw_user_meta_data;
+  if (typeof meta === 'string') {
+    try { meta = JSON.parse(meta); } catch { meta = null; }
+  }
+  const banMeta = (meta && typeof meta === 'object' && meta.ban && typeof meta.ban === 'object') ? meta.ban : null;
+  const rawType = row.ban_type || banMeta?.type || 'permanent';
+  const banType = rawType === 'temporary' ? 'temporary' : 'permanent';
+  const bannedUntil = row.banned_until || banMeta?.until || null;
+  const banReason = row.ban_reason || banMeta?.reason || null;
+  const bannedAt = row.banned_at || banMeta?.bannedAt || null;
+
+  if (banType === 'temporary' && bannedUntil) {
+    const untilMs = new Date(bannedUntil).getTime();
+    if (!Number.isNaN(untilMs) && Date.now() >= untilMs) {
+      return { banned: false, expired: true, ban_type: null, banned_until: null, ban_reason: null, banned_at: null };
+    }
+  }
+
+  return {
+    banned: true,
+    expired: false,
+    ban_type: banType,
+    banned_until: bannedUntil ? new Date(bannedUntil).toISOString() : null,
+    ban_reason: banReason,
+    banned_at: bannedAt || null,
+  };
+}
+
+/**
+ * Fetch live ban state for a user and automatically lift expired temporary bans.
+ */
+async function getUserBanState(userId) {
+  if (!userId) return { banned: false, expired: false, ban_type: null, banned_until: null, ban_reason: null, banned_at: null };
+  const { rows } = await pool.query(
+    `SELECT banned, raw_user_meta_data FROM users WHERE id = $1::uuid LIMIT 1`,
+    [String(userId)]
+  );
+  if (!rows.length) return { banned: false, expired: false, ban_type: null, banned_until: null, ban_reason: null, banned_at: null };
+  const state = extractBanState(rows[0]);
+  if (state.expired) {
+    await pool.query(
+      `UPDATE users SET banned = false, raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) - 'ban' WHERE id = $1::uuid`,
+      [String(userId)]
+    ).catch(() => {});
+  }
+  return state;
+}
+
+/**
+ * Express middleware: rejects banned accounts (403 ACCOUNT_BANNED) from protected actions.
+ */
+async function requireNotBanned(req, res, next) {
+  try {
+    const userId = req.user?.id || req.user?.sub || req.user?.userId;
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+    const banState = await getUserBanState(userId);
+    req.banState = banState;
+    if (banState.banned) {
+      const isTemp = banState.ban_type === 'temporary';
+      const msg = isTemp
+        ? 'Your account is temporarily banned. You cannot deposit, withdraw, edit profile, or play any games.'
+        : 'Your account is permanently banned. You cannot deposit, withdraw, edit profile, or play any games.';
+      return res.status(403).json({
+        error: 'ACCOUNT_BANNED',
+        code: 'ACCOUNT_BANNED',
+        message: msg,
+        ban_type: banState.ban_type,
+        banned_until: banState.banned_until,
+        ban_reason: banState.ban_reason,
+      });
+    }
+    return next();
+  } catch (err) {
+    console.error('[AUTH] requireNotBanned check error:', err.message);
+    return res.status(500).json({ error: 'Failed to verify account status' });
+  }
+}
+
+module.exports = {
+  auth,
+  adminAuth,
+  superAdminAuth,
+  getLiveUserRole,
+  invalidateUserRoleCache,
+  extractBanState,
+  getUserBanState,
+  requireNotBanned,
+};

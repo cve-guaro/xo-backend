@@ -9,10 +9,10 @@ const pool = new Pool({
   ssl: process.env.DATABASE_URL?.includes('supabase') 
     ? { rejectUnauthorized: false } 
     : (process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false),
-  // Tuned for Supabase PgBouncer: lower pool prevents over-subscribing the bouncer's own limit
-  max: Number(process.env.DB_POOL_MAX || 12),
+  // Tuned for Supabase PgBouncer: balanced pool with 10s connect timeout so concurrent admin queries don't fail on TLS latency
+  max: Number(process.env.DB_POOL_MAX || 18),
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 3000,   // Faster failure detection (was 5s)
+  connectionTimeoutMillis: 10000,
   statement_timeout: 30000,        // Kill runaway queries after 30s
 });
 

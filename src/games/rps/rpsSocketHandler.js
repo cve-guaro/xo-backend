@@ -723,10 +723,16 @@ function setupRPSSocket(io) {
         trackSocket(userId, socket.id);
         socket.data = { ...(socket.data || {}), userId, rpsActive: true };
 
-        // Check ban
-        const banCheck = await pool.query('SELECT banned FROM users WHERE id = $1::uuid', [userId]);
-        if (banCheck.rows[0]?.banned) {
-          return ack?.({ ok: false, error: 'ACCOUNT_BANNED' });
+        // Check ban (supports temporary auto-expiry & permanent)
+        const { getUserBanState } = require('../../middleware/Auth');
+        const banState = await getUserBanState(userId);
+        if (banState.banned) {
+          return ack?.({
+            ok: false,
+            error: 'ACCOUNT_BANNED',
+            ban_type: banState.ban_type,
+            banned_until: banState.banned_until,
+          });
         }
 
         // Cross-game / active-room lock check

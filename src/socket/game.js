@@ -7,6 +7,7 @@ require('dotenv').config();
 const { creditPrize } = require('../models/payments.service')
 const { recordFriendship } = require('../services/friendService');
 const { getUserActiveGame, registerActiveGameProviders } = require('../services/activeGameService');
+const { getUserBanState } = require('../middleware/Auth');
 
 // ---- Debug helpers -------------------------------------------------
 // Opt-in only. Previously defaulted ON whenever NODE_ENV !== 'production', which floods
@@ -1470,6 +1471,14 @@ function setupGameSocket(io) {
         rememberUserSocket(socket, userId); // track user online
         const username = decoded.username || "";
 
+        // Ban check before entering matchmaking
+        const banState = await getUserBanState(userId);
+        if (banState.banned) {
+          if (typeof ack === "function") ack({ ok: false, error: "ACCOUNT_BANNED", ban_type: banState.ban_type, banned_until: banState.banned_until });
+          socket.emit("error", { code: "ACCOUNT_BANNED", message: "Your account is banned from playing games." });
+          return;
+        }
+
         // Determine starting search amount (use max if user has enough balance, otherwise min)
         const userRes = await pool.query(
           `SELECT u.r1_10_wins, u.r1_15_wins, u.room_1_wins, u.room_2_wins, u.room_3_wins,
@@ -2471,6 +2480,11 @@ function setupGameSocket(io) {
         rememberUser(senderId);
         rememberUserSocket(socket, senderId);
 
+        const senderBan = await getUserBanState(senderId);
+        if (senderBan.banned) {
+          return socket.emit("friend_invite_result", { ok: false, reason: "account_banned" });
+        }
+
         const safeBet = Number(rawBet) || 0;
         const isLookupOnly = safeBet <= 0;
         const gameType = (rawGameType === 'rps') ? 'rps' : 'xo';
@@ -2652,6 +2666,14 @@ function setupGameSocket(io) {
           const responderName = responderRes.rows[0]?.username || 'Your friend';
           emitToUser(io, senderId, "friend_invite_declined", { byUserId: responderId, byUsername: responderName });
           return;
+        }
+
+        const [senderBan, responderBan] = await Promise.all([
+          getUserBanState(senderId),
+          getUserBanState(responderId),
+        ]);
+        if (senderBan.banned || responderBan.banned) {
+          return socket.emit("error", { code: "ACCOUNT_BANNED", message: "A player account is banned from playing games." });
         }
 
         const [senderActive, responderActive] = await Promise.all([
@@ -2880,6 +2902,11 @@ function setupGameSocket(io) {
         const userId = decoded.sub || decoded.id;
         socket.data = { ...(socket.data || {}), userId };
 
+        const rematchBan = await getUserBanState(userId);
+        if (rematchBan.banned) {
+          return ack?.({ ok: false, error: "ACCOUNT_BANNED" });
+        }
+
         amount = Number(amount || 0);
         if (!opponentId || amount <= 0) {
           return ack?.({ ok: false, error: "Invalid rematch payload" });
@@ -2917,6 +2944,11 @@ function setupGameSocket(io) {
         const decoded = verifyToken(token);
         const userId = decoded.sub || decoded.id;
         socket.data = { ...(socket.data || {}), userId };
+
+        const rematchBan = await getUserBanState(userId);
+        if (rematchBan.banned) {
+          return ack?.({ ok: false, error: "ACCOUNT_BANNED" });
+        }
 
         amount = Number(amount || 0);
         const offer = await getRematchOffer(userId, opponentId) || await getRematchOffer(opponentId, userId);

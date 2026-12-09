@@ -3,7 +3,7 @@ const express = require('express');
 const { randomUUID } = require('crypto');
 const { withTx, pool } = require('../db/index');
 const { METHODS, LIMITS, CHAPA, toCents } = require('../env');
-const { auth } = require('../middleware/Auth');
+const { auth, requireNotBanned } = require('../middleware/Auth');
 const { initDeposit, requestWithdraw } = require("../models/payments.service");
 const { handleWebhook } = require("../models/webhook.controller");
 const { validate, schemas } = require('../middleware/Validation');
@@ -144,7 +144,7 @@ router.get('/chapa-banks', async (req, res) => {
 });
 
 // 1) DEPOSIT
-router.post('/deposit', auth, validate(schemas.deposit), async (req, res) => {
+router.post('/deposit', auth, requireNotBanned, validate(schemas.deposit), async (req, res) => {
   try {
     const userId = req.user.id;
     const { amount, provider, clientRef } = req.body || {};
@@ -213,7 +213,7 @@ router.post('/cancel-deposit', auth, async (req, res) => {
 
 
 // 2) WITHDRAW
-router.post('/withdraw', auth, validate(schemas.withdraw), async (req, res) => {
+router.post('/withdraw', auth, requireNotBanned, validate(schemas.withdraw), async (req, res) => {
   try {
     const userId = req.user.id;
     const { amount, payoutMethod, payoutDestination } = req.body || {};

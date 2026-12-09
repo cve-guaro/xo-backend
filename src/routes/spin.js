@@ -117,6 +117,68 @@ router.get("/history", requireAuth, async (req, res) => {
   }
 });
 
+// ── GET /spin/recent-winners — Public recent resolved spin winners ────────
+router.get("/recent-winners", requireAuth, async (req, res) => {
+  try {
+    const rawMode = String(req.query.mode || "").toUpperCase();
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 5, 1), 20);
+    const params = [];
+    let modeFilter = "";
+    if (rawMode === "RAIL") {
+      params.push(2);
+      modeFilter = ` AND sr.config_id = $${params.length}`;
+    } else if (rawMode === "5_PLAYER") {
+      params.push(1);
+      modeFilter = ` AND sr.config_id = $${params.length}`;
+    }
+    params.push(limit);
+
+    const { rows } = await pool.query(
+      `SELECT sr.id,
+              sr.config_id,
+              sr.prize_amount::numeric AS prize_amount,
+              sr.pot_amount::numeric AS pot_amount,
+              sr.resolved_at,
+              sr.created_at,
+              u.avatar AS winner_avatar,
+              COALESCE(
+                NULLIF(TRIM(u.display_name), ''),
+                NULLIF(TRIM(u.username), ''),
+                CASE
+                  WHEN jsonb_typeof(sr.players) = 'array' AND sr.winning_slice IS NOT NULL
+                    THEN sr.players -> sr.winning_slice ->> 'username'
+                  ELSE NULL
+                END
+              ) AS winner_name
+       FROM spin_rounds sr
+       LEFT JOIN users u ON u.id = sr.winner_user_id
+       WHERE sr.status IN ('paid', 'resolved')
+         AND COALESCE(sr.prize_amount, 0) > 0
+         ${modeFilter}
+       ORDER BY COALESCE(sr.resolved_at, sr.created_at) DESC
+       LIMIT $${params.length}`,
+      params
+    );
+
+    const winners = (rows || [])
+      .filter((r) => r.winner_name && !String(r.winner_name).startsWith("BOT_"))
+      .map((r) => ({
+        id: r.id,
+        name: r.winner_name,
+        avatar: r.winner_avatar || null,
+        amount: Math.round(Number(r.prize_amount || 0)),
+        pot: Math.round(Number(r.pot_amount || 0)),
+        mode: r.config_id === 2 ? "RAIL" : "5_PLAYER",
+        resolvedAt: r.resolved_at || r.created_at,
+      }));
+
+    return res.json({ ok: true, winners });
+  } catch (err) {
+    console.error("[SPIN_API] GET /recent-winners error:", err.message);
+    return res.status(500).json({ ok: false, error: "Failed to load recent winners" });
+  }
+});
+
 // ── GET /spin/round/:id — Round details (for reconnection) ────────────────
 router.get("/round/:id", requireAuth, async (req, res) => {
   try {

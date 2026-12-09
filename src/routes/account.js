@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
 const { pool } = require('../db/index'); // your Postgres client (pg.Pool)
-const { auth } = require('../middleware/Auth.js');
+const { auth, requireNotBanned } = require('../middleware/Auth.js');
 const { validate, schemas } = require('../middleware/Validation.js');
 
 const router = express.Router();
@@ -37,7 +37,7 @@ const avatarUpload = multer({
 });
 
 // POST /account/avatar — Upload compressed profile image
-router.post('/avatar', auth, avatarUpload.single('avatar'), async (req, res) => {
+router.post('/avatar', auth, requireNotBanned, avatarUpload.single('avatar'), async (req, res) => {
   try {
     const userId = req.user?.id || req.user?.sub || req.user?.userId;
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
@@ -58,7 +58,7 @@ router.post('/avatar', auth, avatarUpload.single('avatar'), async (req, res) => 
 });
 
 // DELETE /account/avatar — Remove profile image
-router.delete('/avatar', auth, async (req, res) => {
+router.delete('/avatar', auth, requireNotBanned, async (req, res) => {
   try {
     const userId = req.user?.id || req.user?.sub || req.user?.userId;
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
@@ -87,7 +87,7 @@ router.delete('/avatar', auth, async (req, res) => {
   }
 });
 
-router.post('/avatar/remove', auth, async (req, res) => {
+router.post('/avatar/remove', auth, requireNotBanned, async (req, res) => {
   try {
     const userId = req.user?.id || req.user?.sub || req.user?.userId;
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
@@ -120,6 +120,7 @@ router.post('/avatar/remove', auth, async (req, res) => {
 router.patch(
   "/profile",
   auth,
+  requireNotBanned,
   validate(schemas.updateProfile),
   async (req, res) => {
     try {
