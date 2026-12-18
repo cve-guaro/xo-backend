@@ -6,7 +6,7 @@ const { pool, withTx } = require('../db/index'); // your Postgres client (pg.Poo
 const { ledgerFirstCredit } = require('../models/ledgerFirstCredit');
 const { auth, requireNotBanned } = require('../middleware/Auth.js');
 const { validate, schemas } = require('../middleware/Validation.js');
-const { SETTING_KEYS } = require('../../../shared/settingKeys');
+const { SETTING_KEYS } = require('../constants/settingKeys');
 
 const router = express.Router();
 

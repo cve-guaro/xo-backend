@@ -16,7 +16,7 @@ const { createRealHouseScheduler } = require("./spinHouseScheduler");
 const { getUserActiveGame, registerActiveGameProviders } = require("../services/activeGameService");
 const { getUserBanState } = require("../middleware/Auth");
 const { checkGameplayFeatureAccess } = require("../middleware/Feature");
-const { SETTING_KEYS } = require("../../../shared/settingKeys");
+const { SETTING_KEYS } = require("../constants/settingKeys");
 const {
   cleanupSpinRoundInteractions,
   createSpinInvite,

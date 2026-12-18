@@ -17,7 +17,7 @@ const path = require('path');
 const fs = require('fs');
 const { emitToUserEvent, finishAndPayout, userSockets } = require('../socket/game');
 const { adminAction } = require('../utils/adminAction');
-const { SETTING_KEYS } = require('../../../shared/settingKeys');
+const { SETTING_KEYS } = require('../constants/settingKeys');
 
 
 const router = express.Router();

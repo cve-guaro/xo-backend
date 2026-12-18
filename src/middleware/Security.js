@@ -1,6 +1,6 @@
 const { pool, redis } = require('../db/index');
 const { getLiveUserRole } = require('./Auth');
-const { SETTING_KEYS } = require('../../../shared/settingKeys');
+const { SETTING_KEYS } = require('../constants/settingKeys');
 
 // Short-TTL in-memory cache for lockdown status (5s, matching Redis TTL)
 let _lockdownMemCache = { data: null, expiresAt: 0 };

@@ -1,6 +1,6 @@
 const { pool, redis, getGlobalSetting, invalidateGlobalSettingCache } = require('../db/index');
 const { invalidateLockdownCache } = require('./Security');
-const { SETTING_KEYS } = require('../../../shared/settingKeys');
+const { SETTING_KEYS } = require('../constants/settingKeys');
 
 let _featuresMemCache = { data: null, expiresAt: 0 };
 const FEATURES_MEM_TTL_MS = 15_000;
