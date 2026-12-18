@@ -3,6 +3,7 @@ const express = require('express');
 const router = express.Router();
 const { pool, redis } = require('../db/index');
 const { auth } = require('../middleware/Auth');
+const { isFeatureEnabled } = require('../middleware/Feature');
 
 // ─── Helper: Get current week boundaries (Monday 00:00 → Sunday 23:59) ────────
 function getWeekBounds() {
@@ -73,7 +74,9 @@ async function getSettings(keys) {
 router.get('/weekly', auth, async (req, res) => {
   try {
     const config = await getSettings(['leaderboard_enabled']);
-    const isEnabled = config.leaderboard_enabled !== false && config.leaderboard_enabled !== 'false';
+    const masterEnabled = config.leaderboard_enabled !== false && config.leaderboard_enabled !== 'false';
+    const featureEnabled = await isFeatureEnabled('feature_leaderboard', true);
+    const isEnabled = masterEnabled && featureEnabled;
     if (!isEnabled) {
       return res.json({
         enabled: false,
@@ -448,7 +451,9 @@ router.get('/weekly', auth, async (req, res) => {
 router.get('/podium', auth, async (req, res) => {
   try {
     const config = await getSettings(['leaderboard_enabled']);
-    const isEnabled = config.leaderboard_enabled !== false && config.leaderboard_enabled !== 'false';
+    const masterEnabled = config.leaderboard_enabled !== false && config.leaderboard_enabled !== 'false';
+    const featureEnabled = await isFeatureEnabled('feature_leaderboard', true);
+    const isEnabled = masterEnabled && featureEnabled;
     if (!isEnabled) {
       return res.json({
         enabled: false,

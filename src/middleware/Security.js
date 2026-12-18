@@ -1,5 +1,6 @@
 const { pool, redis } = require('../db/index');
 const { getLiveUserRole } = require('./Auth');
+const { SETTING_KEYS } = require('../../../shared/settingKeys');
 
 // Short-TTL in-memory cache for lockdown status (5s, matching Redis TTL)
 let _lockdownMemCache = { data: null, expiresAt: 0 };
@@ -15,6 +16,20 @@ const ADMIN_PHONES = [
   '0939484533', '251939484533', '+251939484533',
   '0995270894', '251995270894', '+251995270894'
 ];
+
+function normalizePhoneVariants(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return [];
+  const variants = new Set([String(raw || '').trim(), digits]);
+  if (/^251\d{9}$/.test(digits)) {
+    variants.add(`0${digits.slice(3)}`);
+    variants.add(`+${digits}`);
+  } else if (/^0\d{9}$/.test(digits)) {
+    variants.add(`251${digits.slice(1)}`);
+    variants.add(`+251${digits.slice(1)}`);
+  }
+  return Array.from(variants);
+}
 
 // Roles that can bypass the lockdown
 const BYPASS_ROLES = ['superadmin', 'maintenance', 'maintenance_admin', 'admin'];
@@ -62,10 +77,21 @@ async function systemLockdownCheck(req, res, next) {
       return next();
     }
 
-    // ─── BYPASS 3: Admin phone numbers in request body (OTP login) ───
+    // ─── BYPASS 3: Admin phone numbers or Admin/Maintenance/Super Admin guest test login during lockdown ───
     if (req.body && req.body.number) {
       const num = String(req.body.number).replace(/\+/g, '');
-      if (ADMIN_PHONES.includes(num) || ADMIN_PHONES.includes(req.body.number)) {
+      const isTestPrivilegedNum = process.env.ENABLE_TEST_LOGIN !== 'false' && (
+        num === '251900000007' || num === '0900000007' ||
+        num === '251900000006' || num === '0900000006' ||
+        num === '251900000005' || num === '0900000005'
+      );
+      if (isTestPrivilegedNum || ADMIN_PHONES.includes(num) || ADMIN_PHONES.includes(req.body.number)) {
+        return next();
+      }
+    }
+    if (process.env.ENABLE_TEST_LOGIN !== 'false' && (url.endsWith('/guest-login') || url.endsWith('/guest-accounts'))) {
+      const gi = Number(req.body?.guestIndex);
+      if (url.endsWith('/guest-accounts') || gi === 5 || gi === 6 || gi === 7) {
         return next();
       }
     }
@@ -143,11 +169,14 @@ async function systemLockdownCheck(req, res, next) {
           expiresAt: now + LOCKDOWN_MEM_TTL_MS,
         };
       } else {
-        const { rows } = await pool.query(`SELECT key, value FROM global_settings WHERE key IN ('system_emergency_lockout', 'mobile_app_lockout', 'lockdown_whitelist')`);
+        const { rows } = await pool.query(
+          `SELECT key, value FROM global_settings WHERE key = ANY($1::text[])`,
+          [[SETTING_KEYS.SYSTEM_EMERGENCY_LOCKOUT, SETTING_KEYS.MOBILE_APP_LOCKOUT, SETTING_KEYS.LOCKDOWN_WHITELIST]]
+        );
         for (const r of rows) {
-          if (r.key === 'system_emergency_lockout') isEmergencyLocked = (r.value === true || r.value === 'true');
-          if (r.key === 'mobile_app_lockout') isMobileLocked = (r.value === true || r.value === 'true');
-          if (r.key === 'lockdown_whitelist') whitelist = Array.isArray(r.value) ? r.value : [];
+          if (r.key === SETTING_KEYS.SYSTEM_EMERGENCY_LOCKOUT) isEmergencyLocked = (r.value === true || r.value === 'true');
+          if (r.key === SETTING_KEYS.MOBILE_APP_LOCKOUT) isMobileLocked = (r.value === true || r.value === 'true');
+          if (r.key === SETTING_KEYS.LOCKDOWN_WHITELIST) whitelist = Array.isArray(r.value) ? r.value : [];
         }
         const statusObj = { isEmergencyLocked, isMobileLocked, whitelist };
         _lockdownMemCache = { data: statusObj, expiresAt: now + LOCKDOWN_MEM_TTL_MS };
@@ -156,12 +185,21 @@ async function systemLockdownCheck(req, res, next) {
     }
 
     if (isEmergencyLocked) {
-      // Check if user is in whitelist (reuse already-verified JWT payload)
+      // Check if user is in whitelist (normalized phone formats + case-insensitive username)
       let isWhitelisted = false;
       if (verifiedPayload) {
-        const jwtNum = verifiedPayload.number ? String(verifiedPayload.number).replace(/\+/g, '') : null;
-        if (jwtNum && whitelist.includes(jwtNum)) isWhitelisted = true;
-        if (verifiedPayload.username && whitelist.includes(verifiedPayload.username)) isWhitelisted = true;
+        const normalizedWhitelist = new Set();
+        whitelist.forEach((entry) => {
+          normalizePhoneVariants(entry).forEach((v) => normalizedWhitelist.add(v.toLowerCase()));
+          normalizedWhitelist.add(String(entry || '').trim().toLowerCase());
+        });
+        const phoneVars = normalizePhoneVariants(verifiedPayload.number);
+        if (phoneVars.some((v) => normalizedWhitelist.has(v.toLowerCase()))) {
+          isWhitelisted = true;
+        }
+        if (verifiedPayload.username && normalizedWhitelist.has(String(verifiedPayload.username).trim().toLowerCase())) {
+          isWhitelisted = true;
+        }
       }
 
       if (!isWhitelisted) {

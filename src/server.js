@@ -56,13 +56,13 @@ const miniAppApiRoutes = require('./routes/miniapp-api');
 const friendsRoutes = require('./routes/friends');
 const { ensureFriendsTable } = require('./services/friendService');
 
-const authRoutes = require('./routes/auth');
 const { setupGameSocket } = require('./socket/game');
 const { setupSpinSocket } = require('./socket/spinRoom');
 const { setupRPSSocket } = require('./games/rps/rpsSocketHandler');
 const rpsRoutes = require('./routes/rps');
 const { platformDetection } = require('./middleware/Detection');
 const { systemLockdownCheck } = require('./middleware/Security');
+const { getPublicFeatureFlags } = require('./middleware/Feature');
 const { pool, redis } = require('./db/index');
 
 
@@ -378,7 +378,6 @@ app.get('/players/online', async (req, res) => {
 
 // ─── ROUTES ────────────────────────────────────────────────────────────────────
 app.use('/payments', payments);
-app.use('/api/auth', authRoutes);
 app.use("/api/transactions", txRoutes);
 app.use('/user', userRoutes);
 app.use('/friends', friendsRoutes);
@@ -398,59 +397,40 @@ app.use('/api/voice', require('./routes/voice'));
 app.use('/miniapp/v1', miniAppApiRoutes);
 app.use('/rps', rpsRoutes);
 app.use('/api/rps', rpsRoutes);
-// Short-TTL in-process caches prevent DB stamps if Redis is busy or circuit-broken
-let _featuresMemCache = { data: null, expiresAt: 0 };
-let _promoMemCache = { data: null, expiresAt: 0 };
-
 // Public route to fetch feature flags and system status
 app.get('/api/features', async (req, res) => {
-  const CACHE_KEY = 'cache:api_features';
-  const now = Date.now();
   try {
-    if (_featuresMemCache.data && now < _featuresMemCache.expiresAt) {
-      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
-      return res.json(_featuresMemCache.data);
-    }
-
-    // Try Redis cache first, but don't fail if Redis is down
-    try {
-      const cached = await redis.get(CACHE_KEY);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        _featuresMemCache = { data: parsed, expiresAt: now + 15000 };
-        res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
-        return res.json(parsed);
-      }
-    } catch (cacheErr) {
-      console.warn('[FEATURES] Redis cache read failed (falling through to DB):', cacheErr.message);
-    }
-
-    const { rows } = await pool.query("SELECT key, value FROM global_settings WHERE key LIKE 'feature_%' OR key IN ('system_emergency_lockout', 'lockdown_whitelist')");
-    const features = {};
-    rows.forEach(r => features[r.key] = r.value);
-    _featuresMemCache = { data: features, expiresAt: Date.now() + 15000 };
-
-    // Try to cache, but don't fail if Redis is down
-    try {
-      await redis.setex(CACHE_KEY, 30, JSON.stringify(features));
-    } catch (cacheErr) {
-      console.warn('[FEATURES] Redis cache write failed (non-fatal):', cacheErr.message);
-    }
-    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
-    res.json(features);
+    const features = await getPublicFeatureFlags();
+    res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=15');
+    return res.json(features);
   } catch (err) {
     console.error('[FEATURES] Failed to fetch features:', err.message);
-    res.status(500).json({ error: 'Failed to fetch features' });
+    return res.status(500).json({ error: 'Failed to fetch features' });
   }
 });
 
-// Public route: fetch active promotion popup (no auth needed)
+// In-memory short TTL cache for active promotion popup
+let _promoMemCache = { data: null, expiresAt: 0 };
+
+async function clearPromoPopupCache() {
+  _promoMemCache = { data: null, expiresAt: 0 };
+  try {
+    await redis.del('cache:promo_popup_active');
+  } catch (err) {
+    console.warn('[PROMO] Redis cache clear failed (non-fatal):', err.message);
+  }
+}
+app.set('clearPromoPopupCache', clearPromoPopupCache);
+
+const { recordPromoPopupEvent } = require('./utils/promoAnalytics');
+
+// Public route: fetch ALL active promotion popups (no auth needed)
 app.get('/promo-popup/active', async (req, res) => {
   const CACHE_KEY = 'cache:promo_popup_active';
   const now = Date.now();
   try {
     if (_promoMemCache.data && now < _promoMemCache.expiresAt) {
-      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+      res.setHeader('Cache-Control', 'no-cache');
       return res.json(_promoMemCache.data);
     }
 
@@ -459,7 +439,7 @@ app.get('/promo-popup/active', async (req, res) => {
       if (cached) {
         const parsed = JSON.parse(cached);
         _promoMemCache = { data: parsed, expiresAt: now + 15000 };
-        res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+        res.setHeader('Cache-Control', 'no-cache');
         return res.json(parsed);
       }
     } catch (cacheErr) {
@@ -467,27 +447,68 @@ app.get('/promo-popup/active', async (req, res) => {
     }
 
     const { rows } = await pool.query(`
-      SELECT id, image_url, display_duration, starts_at, expires_at, is_active
+      SELECT id, image_url, display_duration, starts_at, expires_at, is_active, created_at
       FROM promo_popups
       WHERE is_active = true
         AND (starts_at IS NULL OR starts_at <= NOW())
         AND (expires_at IS NULL OR expires_at > NOW())
       ORDER BY created_at DESC
-      LIMIT 1
     `);
-    
-    const responseData = rows.length === 0 ? { ok: true, popup: null } : { ok: true, popup: rows[0] };
+
+    const responseData = {
+      ok: true,
+      popups: rows,
+      popup: rows[0] || null,
+    };
     _promoMemCache = { data: responseData, expiresAt: Date.now() + 15000 };
     try {
       await redis.setex(CACHE_KEY, 30, JSON.stringify(responseData));
     } catch (cacheErr) {
       console.warn('[PROMO] Redis cache write failed (non-fatal):', cacheErr.message);
     }
-    res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+    res.setHeader('Cache-Control', 'no-cache');
     return res.json(responseData);
   } catch (err) {
     console.error('[PUBLIC] GET /promo-popup/active err', err);
     return res.status(500).json({ error: 'Failed to fetch promo popup' });
+  }
+});
+
+// Public route: record per-promotion view / completion / dismiss reach event
+app.post('/promo-popup/:id/track', async (req, res) => {
+  try {
+    const popupId = req.params.id;
+    if (!/^[0-9a-f-]{36}$/i.test(String(popupId || ''))) {
+      return res.status(400).json({ error: 'Invalid promotion ID' });
+    }
+    let userId = null;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const jwt = require('jsonwebtoken');
+        const pubKey = process.env.JWT_PUBLIC_KEY || process.env.JWT_SECRET;
+        const payload = jwt.verify(authHeader.slice(7), pubKey, { algorithms: ['HS256'] });
+        if (payload?.id) userId = String(payload.id);
+      } catch {}
+    }
+
+    const { event_type, watch_seconds, viewer_key } = req.body || {};
+    const fallbackAnon = `anon_${String(req.headers['user-agent'] || 'web').slice(0, 32)}`;
+    const resolvedViewer = userId
+      ? `user:${userId}`
+      : String(viewer_key || fallbackAnon).slice(0, 120);
+
+    await recordPromoPopupEvent({
+      popupId,
+      userId,
+      viewerKey: resolvedViewer,
+      eventType: event_type,
+      watchSeconds: watch_seconds,
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[PUBLIC] POST /promo-popup/:id/track err', err);
+    return res.status(500).json({ error: 'Failed to track promotion event' });
   }
 });
 

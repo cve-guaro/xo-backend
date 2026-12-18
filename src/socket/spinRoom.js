@@ -15,6 +15,8 @@ const { scheduleBotFill, getBot } = require("./spinBot");
 const { createRealHouseScheduler } = require("./spinHouseScheduler");
 const { getUserActiveGame, registerActiveGameProviders } = require("../services/activeGameService");
 const { getUserBanState } = require("../middleware/Auth");
+const { checkGameplayFeatureAccess } = require("../middleware/Feature");
+const { SETTING_KEYS } = require("../../../shared/settingKeys");
 const {
   cleanupSpinRoundInteractions,
   createSpinInvite,
@@ -111,7 +113,7 @@ const CONFIG_CACHE_TTL = 30_000; // 30s
 async function getSpinConfigs() {
   const now = Date.now();
   if (_configCache && (now - _configCacheTs) < CONFIG_CACHE_TTL) {
-    const entryAmount = await getGlobalSetting('spin_5p_entry_amount', 100);
+    const entryAmount = await getGlobalSetting(SETTING_KEYS.SPIN_5P_ENTRY_AMOUNT, 100);
     _configCache = _configCache.map(c => {
       if (c.id === 1) return { ...c, bet_amount: entryAmount };
       return c;
@@ -123,7 +125,7 @@ async function getSpinConfigs() {
       `SELECT id, name, bet_amount, max_players, house_cut_percent, is_active
        FROM spin_room_configs WHERE is_active = true ORDER BY id ASC`
     );
-    const entryAmount = await getGlobalSetting('spin_5p_entry_amount', 100);
+    const entryAmount = await getGlobalSetting(SETTING_KEYS.SPIN_5P_ENTRY_AMOUNT, 100);
     const updatedRows = rows.map(c => {
       if (c.id === 1) return { ...c, bet_amount: entryAmount };
       return c;
@@ -596,7 +598,7 @@ async function finalizeSpinRematch(io, originalRoundId) {
   }
 
   // Start bot fill scheduler for remaining seats in 5_PLAYER mode if needed
-  const fivepBotsEnabled = await getGlobalSetting("spin_5p_bots_enabled", true);
+  const fivepBotsEnabled = await getGlobalSetting(SETTING_KEYS.SPIN_5P_BOTS_ENABLED, true);
   if (fivepBotsEnabled && newRound.status === "waiting" && newRound.players.length < newRound.maxPlayers) {
     // 5-20s random per bot, 20s gap between each
     const botDelays = [
@@ -989,7 +991,7 @@ function setupSpinSocket(io) {
         }
 
         // Check if Spin game is globally enabled
-        const isEnabled = await getGlobalSetting("spin_game_enabled", true);
+        const isEnabled = await getGlobalSetting(SETTING_KEYS.SPIN_GAME_ENABLED, true);
         if (!isEnabled) {
           return ack?.({ ok: false, error: "SPIN_GAME_DISABLED" });
         }
@@ -1042,10 +1044,16 @@ function setupSpinSocket(io) {
           });
         }
 
+        // Maintenance / matchmaking feature lock check (admins & maintenance bypass)
+        const spinMmAccess = await checkGameplayFeatureAccess(userId, SETTING_KEYS.FEATURE_MATCHMAKING, decoded?.role || socket.data?.role);
+        if (!spinMmAccess.allowed) {
+          return ack?.({ ok: false, error: spinMmAccess.code, message: spinMmAccess.message });
+        }
+
         // Check Granular 3-Switch Spin Locks
-        const spinLockAll = await getGlobalSetting("spin_lock_all", false);
-        const spinLockRail = await getGlobalSetting("spin_lock_rail", false);
-        const spinLock5p = await getGlobalSetting("spin_lock_5p", false);
+        const spinLockAll = await getGlobalSetting(SETTING_KEYS.SPIN_LOCK_ALL, false);
+        const spinLockRail = await getGlobalSetting(SETTING_KEYS.SPIN_LOCK_RAIL, false);
+        const spinLock5p = await getGlobalSetting(SETTING_KEYS.SPIN_LOCK_5P, false);
 
         if (spinLockAll === true || spinLockAll === 'true') {
           return ack?.({ ok: false, error: "SPIN_LOCKED", message: "Spin game rooms are currently locked for maintenance." });
@@ -1107,8 +1115,8 @@ function setupSpinSocket(io) {
         });
 
         // Manage bot scheduling
-        const railBotsEnabled = await getGlobalSetting("spin_rail_bots_enabled", true);
-        const fivepBotsEnabled = await getGlobalSetting("spin_5p_bots_enabled", true);
+        const railBotsEnabled = await getGlobalSetting(SETTING_KEYS.SPIN_RAIL_BOTS_ENABLED, true);
+        const fivepBotsEnabled = await getGlobalSetting(SETTING_KEYS.SPIN_5P_BOTS_ENABLED, true);
 
         const realUsersCount = round.players.filter(p => !p.isBot).length;
         const currentBotsCount = round.players.filter(p => p.isBot).length;
@@ -1162,7 +1170,7 @@ function setupSpinSocket(io) {
               startCountdown(io, round);
             }
           } else if (round.mode === "5_PLAYER") {
-            const fivepBotsEnabled = await getGlobalSetting("spin_5p_bots_enabled", true);
+            const fivepBotsEnabled = await getGlobalSetting(SETTING_KEYS.SPIN_5P_BOTS_ENABLED, true);
             if (round.players.length >= round.maxPlayers) {
               // 5 seats full: start short 5-second countdown to lock
               if (!round.countdownInterval) {
@@ -1692,6 +1700,10 @@ function setupSpinSocket(io) {
         const senderBan = await getUserBanState(senderId);
         if (senderBan.banned) {
           return ack?.({ ok: false, error: "ACCOUNT_BANNED", message: "Your account is banned." });
+        }
+        const spinFmAccess = await checkGameplayFeatureAccess(senderId, "feature_friend_match", decoded?.role);
+        if (!spinFmAccess.allowed) {
+          return ack?.({ ok: false, error: spinFmAccess.code, message: spinFmAccess.message });
         }
 
         const { targetUserId, mode, entryAmount, roundId } = data || {};

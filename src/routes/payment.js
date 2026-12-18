@@ -4,6 +4,7 @@ const { randomUUID } = require('crypto');
 const { withTx, pool } = require('../db/index');
 const { METHODS, LIMITS, CHAPA, toCents } = require('../env');
 const { auth, requireNotBanned } = require('../middleware/Auth');
+const { checkFeature } = require('../middleware/Feature');
 const { initDeposit, requestWithdraw } = require("../models/payments.service");
 const { handleWebhook } = require("../models/webhook.controller");
 const { validate, schemas } = require('../middleware/Validation');
@@ -63,15 +64,54 @@ router.get('/methods', auth, async (req, res) => {
     return res.status(500).json({ detail: "failed to return payment methods" });
   }
 });
-// Chapa Return Page — After payment completes, immediately redirect to home page without showing receipt UI
+// Chapa Return Page — Verify with Chapa API before crediting; never trust URL params
 router.get('/chapa-return', async (req, res) => {
-  const { tx_ref, status } = req.query;
-  if (tx_ref && (status === 'success' || !status)) {
+  const rawTxRef = req.query?.tx_ref;
+  const cleanTxRef = typeof rawTxRef === 'string' ? rawTxRef.trim() : '';
+
+  if (cleanTxRef) {
     try {
-      const { completeDeposit } = require('../models/payments.service');
-      await completeDeposit(tx_ref, 'CHAPA', 'CHAPA_RETURN_' + Date.now());
+      const { rows } = await pool.query(
+        `SELECT id, amount, status
+         FROM wallet_transactions
+         WHERE tx_type = 'DEPOSIT'
+           AND provider = 'CHAPA'
+           AND (id::text = $1 OR provider_ref::text = $1)
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [cleanTxRef]
+      );
+      const pendingTx = rows[0];
+
+      if (pendingTx && pendingTx.status === 'PENDING') {
+        const ChapaModel = require('../models/Chapa');
+        const chapaVer = await ChapaModel.verifyTx(cleanTxRef);
+        const vData = chapaVer?.data || {};
+
+        const topOk = String(chapaVer?.status || '').toLowerCase() === 'success';
+        const dataOk = String(vData?.status || '').toLowerCase() === 'success';
+        const verifiedAmt = Number(vData?.amount);
+        const expectedAmt = Number(pendingTx.amount);
+        const amountMatches = Number.isFinite(verifiedAmt) && verifiedAmt > 0 && Math.abs(verifiedAmt - expectedAmt) < 0.01;
+        const currencyMatches = String(vData?.currency || '').trim().toUpperCase() === 'ETB';
+        const refMatches = !vData?.tx_ref || String(vData.tx_ref) === String(pendingTx.id) || String(vData.tx_ref) === cleanTxRef;
+
+        if (topOk && dataOk && amountMatches && currencyMatches && refMatches) {
+          const { completeDeposit } = require('../models/payments.service');
+          await completeDeposit(pendingTx.id, 'CHAPA', vData.reference || null);
+        } else {
+          console.warn('[CHAPA_RETURN] Verification check did not match PENDING row:', {
+            txRef: cleanTxRef,
+            topOk,
+            dataOk,
+            amountMatches,
+            currencyMatches,
+            refMatches,
+          });
+        }
+      }
     } catch (e) {
-      console.log('[DEPOSIT COMPLETE LOG]', e.message);
+      console.error('[CHAPA_RETURN] Verification error:', e.message);
     }
   }
   const frontendBase = process.env.APP_URL || process.env.FRONTEND_URL || (process.env.NODE_ENV === 'production'
@@ -144,7 +184,7 @@ router.get('/chapa-banks', async (req, res) => {
 });
 
 // 1) DEPOSIT
-router.post('/deposit', auth, requireNotBanned, validate(schemas.deposit), async (req, res) => {
+router.post('/deposit', auth, requireNotBanned, checkFeature('feature_deposits'), validate(schemas.deposit), async (req, res) => {
   try {
     const userId = req.user.id;
     const { amount, provider, clientRef } = req.body || {};
@@ -213,7 +253,7 @@ router.post('/cancel-deposit', auth, async (req, res) => {
 
 
 // 2) WITHDRAW
-router.post('/withdraw', auth, requireNotBanned, validate(schemas.withdraw), async (req, res) => {
+router.post('/withdraw', auth, requireNotBanned, checkFeature('feature_withdrawals'), validate(schemas.withdraw), async (req, res) => {
   try {
     const userId = req.user.id;
     const { amount, payoutMethod, payoutDestination } = req.body || {};

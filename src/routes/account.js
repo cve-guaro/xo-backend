@@ -2,9 +2,11 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
-const { pool } = require('../db/index'); // your Postgres client (pg.Pool)
+const { pool, withTx } = require('../db/index'); // your Postgres client (pg.Pool)
+const { ledgerFirstCredit } = require('../models/ledgerFirstCredit');
 const { auth, requireNotBanned } = require('../middleware/Auth.js');
 const { validate, schemas } = require('../middleware/Validation.js');
+const { SETTING_KEYS } = require('../../../shared/settingKeys');
 
 const router = express.Router();
 
@@ -129,14 +131,39 @@ router.patch(
       const { BOT_NAMES } = require('../socket/spinBot');
 
       // Zod has already validated and sanitized req.body
-      const { username, display_name, avatar } = req.body;
-      if (!username && !display_name && !avatar) {
+      const { username, display_name, avatar, age, gender } = req.body;
+      if (!username && display_name === undefined && avatar === undefined && age === undefined && gender === undefined) {
         return res.status(400).json({ message: "No data provided" });
+      }
+
+      const existingRes = await pool.query(
+        `SELECT username, display_name, new_user, raw_user_meta_data FROM users WHERE id = $1 LIMIT 1`,
+        [userId]
+      );
+      if (!existingRes.rows.length) return res.status(404).json({ message: "User not found" });
+      const existingUser = existingRes.rows[0];
+      const existingMeta = typeof existingUser.raw_user_meta_data === 'string'
+        ? (() => { try { return JSON.parse(existingUser.raw_user_meta_data) || {}; } catch { return {}; } })()
+        : (existingUser.raw_user_meta_data || {});
+      const isCompletingNewProfile = !existingUser.username || !existingUser.display_name || Boolean(existingUser.new_user);
+
+      if (isCompletingNewProfile) {
+        const nextAge = age !== undefined ? age : existingMeta.age;
+        const nextGender = gender !== undefined ? gender : existingMeta.gender;
+        if (!nextAge || !nextGender) {
+          return res.status(400).json({ message: "Age (18+) and gender are required to complete your profile" });
+        }
       }
 
       if (username && BOT_NAMES.map(n => n.toLowerCase()).includes(String(username).toLowerCase())) {
         return res.status(400).json({ message: "Username is already taken" });
       }
+
+      // Check whether migration 015 dedicated age/gender columns exist on users
+      const colRes = await pool.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name IN ('age', 'gender')`
+      ).catch(() => ({ rows: [] }));
+      const colSet = new Set(colRes.rows.map(r => r.column_name));
 
       // --- Build dynamic update ---
       const fields = [];
@@ -155,6 +182,24 @@ router.patch(
         fields.push(`avatar = $${idx++}`);
         values.push(avatar);
       }
+      if (age !== undefined && colSet.has('age')) {
+        fields.push(`age = $${idx++}`);
+        values.push(age);
+      }
+      if (gender !== undefined && colSet.has('gender')) {
+        fields.push(`gender = $${idx++}`);
+        values.push(gender);
+      }
+      if (age !== undefined || gender !== undefined) {
+        const metaPatch = {};
+        if (age !== undefined) metaPatch.age = age;
+        if (gender !== undefined) metaPatch.gender = gender;
+        fields.push(`raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) || $${idx++}::jsonb`);
+        values.push(JSON.stringify(metaPatch));
+      }
+      if (existingUser.new_user) {
+        fields.push(`new_user = false`);
+      }
 
       values.push(userId); // final placeholder for WHERE
 
@@ -162,7 +207,7 @@ router.patch(
         UPDATE users
         SET ${fields.join(", ")}, updated_at = NOW()
         WHERE id = $${idx}
-        RETURNING id, username, display_name, avatar;
+        RETURNING id, username, display_name, avatar, raw_user_meta_data${colSet.has('age') ? ', age' : ''}${colSet.has('gender') ? ', gender' : ''};
       `;
 
       console.log("Executing query:", query, "with values:", values);
@@ -176,7 +221,7 @@ router.patch(
             UPDATE users
             SET ${fields.join(", ")}
             WHERE id = $${idx}
-            RETURNING id, username, display_name, avatar;
+            RETURNING id, username, display_name, avatar, raw_user_meta_data${colSet.has('age') ? ', age' : ''}${colSet.has('gender') ? ', gender' : ''};
           `;
           result = await pool.query(fallbackQuery, values);
         } else {
@@ -186,7 +231,22 @@ router.patch(
 
       if (result.rowCount === 0) return res.status(404).json({ message: "User not found" });
 
-      res.json({ ok: true, user: result.rows[0] });
+      const updated = result.rows[0];
+      const uMeta = typeof updated.raw_user_meta_data === 'string'
+        ? (() => { try { return JSON.parse(updated.raw_user_meta_data) || {}; } catch { return {}; } })()
+        : (updated.raw_user_meta_data || {});
+
+      res.json({
+        ok: true,
+        user: {
+          id: updated.id,
+          username: updated.username,
+          display_name: updated.display_name,
+          avatar: updated.avatar,
+          age: updated.age ?? uMeta.age ?? null,
+          gender: updated.gender ?? uMeta.gender ?? null,
+        }
+      });
     } catch (err) {
       if (err.code === '23505' && err.constraint === 'users_username_key') {
         return res.status(400).json({ message: "Username is already taken" });
@@ -392,10 +452,10 @@ router.patch("/welcome-seen", auth, async (req, res) => {
     const userId = req.user?.id || req.user?.sub || req.user?.userId;
 
     // 1. Get current giveaway configuration
-    const settingsRes = await pool.query(`
-      SELECT key, value FROM global_settings 
-      WHERE key IN ('current_giveaway_version', 'welcome_bonus_amount', 'welcome_bonus_active')
-    `);
+    const settingsRes = await pool.query(
+      `SELECT key, value FROM global_settings WHERE key = ANY($1::text[])`,
+      [[SETTING_KEYS.CURRENT_GIVEAWAY_VERSION, SETTING_KEYS.WELCOME_BONUS_AMOUNT, SETTING_KEYS.WELCOME_BONUS_ACTIVE]]
+    );
     const config = {};
     for (const r of settingsRes.rows) config[r.key] = r.value;
 
@@ -457,10 +517,16 @@ async function getGlobalAccountConfig() {
     return _accountGlobalConfigCache.data;
   }
 
-  const settingsPromise = pool.query(`
-    SELECT key, value FROM global_settings 
-    WHERE key IN ('current_giveaway_version', 'welcome_bonus_active', 'welcome_bonus_amount', 'referral_enabled', 'rooms_locked')
-  `);
+  const settingsPromise = pool.query(
+    `SELECT key, value FROM global_settings WHERE key = ANY($1::text[])`,
+    [[
+      SETTING_KEYS.CURRENT_GIVEAWAY_VERSION,
+      SETTING_KEYS.WELCOME_BONUS_ACTIVE,
+      SETTING_KEYS.WELCOME_BONUS_AMOUNT,
+      SETTING_KEYS.REFERRAL_ENABLED,
+      SETTING_KEYS.ROOMS_LOCKED,
+    ]]
+  );
   const popupPromise = pool.query(`
     SELECT image_url, display_duration, expires_at, is_active 
     FROM promo_popups 
@@ -590,89 +656,106 @@ router.get('/bonus-logs', auth, async (req, res) => {
   }
 });
 
-// POST /account/redeem-code -> Redeem promocode
+// POST /account/redeem-code -> Redeem promocode (transactional + race-safe)
 router.post('/redeem-code', auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const { code } = req.body;
-    
+
     if (!code || typeof code !== 'string' || code.trim().length < 3) {
       return res.status(400).json({ error: 'Invalid code format' });
     }
 
     const cleanCode = code.trim().toUpperCase();
 
-    // Find active promocode (robust query)
-    const codeRes = await pool.query(`
-      SELECT * FROM promocodes 
-      WHERE UPPER(code) = $1 
-        AND (is_active IS NULL OR is_active = true)
-        AND (starts_at IS NULL OR starts_at <= NOW())
-        AND (expires_at IS NULL OR expires_at >= NOW())
-    `, [cleanCode]);
+    const out = await withTx(async (client) => {
+      // 1) Lock active promocode row
+      const codeRes = await client.query(
+        `SELECT * FROM promocodes
+         WHERE UPPER(code) = $1
+           AND (is_active IS NULL OR is_active = true)
+           AND (starts_at IS NULL OR starts_at <= NOW())
+           AND (expires_at IS NULL OR expires_at >= NOW())
+         FOR UPDATE`,
+        [cleanCode]
+      );
 
-    if (codeRes.rows.length === 0) {
-      return res.status(400).json({ error: 'Invalid or expired code' });
-    }
+      if (codeRes.rows.length === 0) {
+        throw Object.assign(new Error('Invalid or expired code'), { status: 400 });
+      }
 
-    const promocode = codeRes.rows[0];
+      const promocode = codeRes.rows[0];
+      const amount = Math.floor(Number(promocode.amount ?? promocode.reward_amount ?? 0));
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw Object.assign(new Error('Invalid promocode amount'), { status: 400 });
+      }
 
-    // Check usage limit if set
-    if (promocode.usage_limit !== null && promocode.usage_limit !== undefined && promocode.usage_limit > 0) {
-      const claimCountRes = await pool.query(
-        `SELECT COUNT(*)::int AS cnt FROM promocode_claims WHERE promocode_id = $1`,
+      // 2) Check usage_limit inside the transaction while promo row is locked
+      if (promocode.usage_limit !== null && promocode.usage_limit !== undefined && Number(promocode.usage_limit) > 0) {
+        const claimCountRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM promocode_claims WHERE promo_id = $1`,
+          [promocode.id]
+        );
+        if ((claimCountRes.rows[0]?.cnt || 0) >= Number(promocode.usage_limit)) {
+          throw Object.assign(new Error('Code usage limit reached'), { status: 400 });
+        }
+      }
+
+      // 3) Atomic claim insert guarded by UNIQUE (promo_id, user_id)
+      const claimInsert = await client.query(
+        `INSERT INTO promocode_claims (promo_id, user_id)
+         VALUES ($1, $2)
+         ON CONFLICT (promo_id, user_id) DO NOTHING
+         RETURNING id`,
+        [promocode.id, userId]
+      );
+      if (claimInsert.rowCount === 0) {
+        throw Object.assign(new Error('Code already redeemed'), { status: 400 });
+      }
+
+      // 4) Ledger-first credit with deterministic idempotency key PROMO_<promoId>_<userId>
+      await client.query(`SELECT fn_wallet_ensure($1::uuid)`, [userId]);
+      const idempotencyKey = `PROMO_${promocode.id}_${userId}`;
+      const { inserted } = await ledgerFirstCredit(client, {
+        userId,
+        txType: 'BONUS',
+        amount,
+        status: 'COMPLETED',
+        idempotencyKey,
+        provider: 'PROMOCODE',
+        meta: { promocodeId: promocode.id, code: cleanCode, title: promocode.title || null },
+      });
+      if (!inserted) {
+        throw Object.assign(new Error('Code already redeemed'), { status: 400 });
+      }
+
+      await client.query(
+        `UPDATE wallets
+         SET available_balance = available_balance + $1,
+             bonus_balance = COALESCE(bonus_balance, 0) + $1,
+             updated_at = now()
+         WHERE user_id = $2`,
+        [amount, userId]
+      );
+
+      await client.query(
+        `UPDATE promocodes SET usage_count = COALESCE(usage_count, 0) + 1 WHERE id = $1`,
         [promocode.id]
       );
-      if ((claimCountRes.rows[0]?.cnt || 0) >= Number(promocode.usage_limit)) {
-        return res.status(400).json({ error: 'Code usage limit reached' });
-      }
-    }
 
-    // Check if user already used it
-    const usageRes = await pool.query(`
-      SELECT 1 FROM promocode_claims 
-      WHERE promocode_id = $1 AND user_id = $2
-    `, [promocode.id, userId]);
+      await client.query(
+        `INSERT INTO bonus_logs (user_id, amount, reason) VALUES ($1, $2, $3)`,
+        [userId, amount, promocode.title || `Promocode: ${cleanCode}`]
+      );
 
-    if (usageRes.rows.length > 0) {
-      return res.status(400).json({ error: 'Code already redeemed' });
-    }
+      return { amount };
+    });
 
-    const amount = Number(promocode.amount);
-
-    // Apply bonus
-    await pool.query(`
-      UPDATE wallets 
-      SET bonus_balance = bonus_balance + $1,
-          available_balance = available_balance + $1
-      WHERE user_id = $2
-    `, [amount, userId]);
-
-    // Log usage
-    await pool.query(`
-      INSERT INTO promocode_claims (promocode_id, user_id) VALUES ($1, $2)
-    `, [promocode.id, userId]);
-
-    // Update usage count if column exists
-    await pool.query(`
-      UPDATE promocodes SET usage_count = COALESCE(usage_count, 0) + 1 WHERE id = $1
-    `).catch(() => {});
-
-    // Log bonus
-    await pool.query(`
-      INSERT INTO bonus_logs (user_id, amount, reason) VALUES ($1, $2, $3)
-    `, [userId, amount, promocode.title || `Promocode: ${cleanCode}`]);
-
-    // Audit trail: record in wallet_transactions for reconciliation
-    await pool.query(`
-      INSERT INTO wallet_transactions (user_id, tx_type, amount, status, provider, meta, idempotency_key)
-      VALUES ($1, 'GIFT', $2, 'COMPLETED', 'PROMOCODE', $3, $4)
-      ON CONFLICT (user_id, idempotency_key) DO NOTHING
-    `, [userId, amount, JSON.stringify({ promocodeId: promocode.id, title: promocode.title }), `PROMOCODE_${promocode.id}_${userId}`])
-    .catch(err => console.error('[WALLET_TX] Promocode claim tx log error:', err));
-
-    return res.json({ ok: true, amount });
+    return res.json({ ok: true, amount: out.amount });
   } catch (err) {
+    if (err.status) {
+      return res.status(err.status).json({ error: err.message });
+    }
     console.error('[account] /redeem-code error:', err);
     return res.status(500).json({ error: 'Server error' });
   }

@@ -8,14 +8,17 @@ const { auth } = require("../middleware/Auth");
 const { pool } = require("../db/index");
 const {
   getFriendsList,
+  getFollowersList,
   searchUsersForFriendship,
   addFriendManual,
+  removeFriendManual,
   resolveUserByIdOrUsername,
   createSpinFriendRequest,
   respondToSpinFriendRequest,
 } = require("../services/friendService");
 const { getUserActiveGame } = require("../services/activeGameService");
 const { isUserOnline, emitToUserEvent } = require("../socket/game");
+const notificationsRouter = require("./notifications");
 
 const router = express.Router();
 
@@ -55,7 +58,8 @@ router.get("/search", auth, async (req, res) => {
     const userId = req.user.id;
     const q = req.query.q || "";
     const roundId = req.query?.roundId ? String(req.query.roundId) : undefined;
-    const users = await searchUsersForFriendship(userId, q, isUserOnline, { roundId });
+    const includeOnline = req.query?.includeOnline === "1" || req.query?.includeOnline === "true";
+    const users = await searchUsersForFriendship(userId, q, isUserOnline, { roundId, includeOnline });
     return res.json({ ok: true, users });
   } catch (err) {
     console.error("[FRIENDS_ROUTE] GET /search error:", err.message);
@@ -187,9 +191,33 @@ router.post("/respond", auth, async (req, res) => {
 });
 
 /**
+ * GET /friends/network
+ * Return both added friends and followers (people who added this user back yet).
+ */
+router.get("/network", auth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const [friends, followers] = await Promise.all([
+      getFriendsList(userId, isUserOnline),
+      getFollowersList(userId),
+    ]);
+    return res.json({
+      ok: true,
+      friends,
+      followers,
+      friendsCount: friends.length,
+      followersCount: followers.length,
+    });
+  } catch (err) {
+    console.error("[FRIENDS_ROUTE] GET /network error:", err.message);
+    return res.status(500).json({ error: "Failed to fetch friends and followers" });
+  }
+});
+
+/**
  * POST /friends/add
  * Body: { friendId, username }
- * Preserved intact for XO RoomSheet backwards compatibility.
+ * Adds/follows a user and notifies them to add back if not yet mutual.
  */
 router.post("/add", auth, async (req, res) => {
   try {
@@ -201,6 +229,21 @@ router.post("/add", auth, async (req, res) => {
     }
 
     const friend = await addFriendManual(userId, target, isUserOnline);
+    const notice = friend._followerNotice;
+    if (notice) {
+      notificationsRouter.invalidateUnreadCountCache?.(notice.targetUserId);
+      emitToUserSafe(req, notice.targetUserId, "friend_followed", {
+        fromUserId: notice.meta.fromUserId,
+        fromUsername: notice.meta.fromUsername,
+        fromDisplayName: notice.meta.fromDisplayName,
+        title: notice.title,
+        message: notice.message,
+      });
+      emitToUserSafe(req, notice.targetUserId, "info", {
+        title: notice.title,
+        message: notice.message,
+      });
+    }
     return res.json({ ok: true, friend });
   } catch (err) {
     if (err.message === "USER_NOT_FOUND") {
@@ -213,5 +256,33 @@ router.post("/add", auth, async (req, res) => {
     return res.status(500).json({ error: "Failed to add friend" });
   }
 });
+
+/**
+ * POST /friends/remove & DELETE /friends/:friendId
+ * Removes a friend from the current user's friends list.
+ */
+async function handleRemoveFriend(req, res) {
+  try {
+    const userId = req.user.id;
+    const target = req.params.friendId || req.body?.friendId || req.body?.username;
+    if (!target) {
+      return res.status(400).json({ error: "friendId or username required" });
+    }
+    const result = await removeFriendManual(userId, target);
+    return res.json({ ok: true, removed: result.removed, removedId: result.targetId });
+  } catch (err) {
+    if (err.message === "USER_NOT_FOUND") {
+      return res.status(404).json({ error: "User not found" });
+    }
+    if (err.message === "CANNOT_REMOVE_SELF") {
+      return res.status(400).json({ error: "Cannot remove yourself" });
+    }
+    console.error("[FRIENDS_ROUTE] remove friend error:", err.message);
+    return res.status(500).json({ error: "Failed to remove friend" });
+  }
+}
+
+router.post("/remove", auth, handleRemoveFriend);
+router.delete("/:friendId", auth, handleRemoveFriend);
 
 module.exports = router;

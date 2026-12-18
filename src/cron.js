@@ -1,8 +1,139 @@
 const cron = require('node-cron');
-const { pool, withTx } = require('./db');
+const { pool, withTx, redis } = require('./db');
 const { verifyPendingPayouts } = require('./cron/verifyPendingPayouts');
 const { verifyPendingDeposits } = require('./cron/verifyPendingDeposits');
 const { ledgerFirstCredit } = require('./models/ledgerFirstCredit');
+const { activeRooms, cleanupRoom } = require('./games/rps/RPSRoomManager');
+
+/**
+ * Recover RPS matches left 'active' for >30 minutes after a server crash.
+ * Refunds both players atomically via ledgerFirstCredit + exact stake buckets,
+ * never refunds twice, and skips matches already paid or still running in memory.
+ */
+async function recoverStuckRpsGames() {
+  let cleaned = 0;
+
+  // Detect optional bucket/timestamp columns so recovery works both before and after migration 013.
+  const colRes = await pool.query(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'rps_games'`
+  ).catch(() => ({ rows: [] }));
+  if (!colRes.rows.length) return 0;
+
+  const colSet = new Set(colRes.rows.map(r => r.column_name));
+  const hasBucketCols = colSet.has('bonus_used_p1')
+    && colSet.has('bonus_used_p2')
+    && colSet.has('withdrawable_used_p1')
+    && colSet.has('withdrawable_used_p2');
+  const hasUpdatedAt = colSet.has('updated_at');
+
+  const { rows: candidates } = await pool.query(`
+    SELECT id, room_id
+    FROM rps_games
+    WHERE status = 'active'
+      AND created_at < NOW() - INTERVAL '30 MINUTES'
+    ORDER BY created_at
+    LIMIT 100
+  `);
+
+  for (const { id, room_id } of candidates) {
+    // Never refund a match still running in live server memory
+    const liveGame = activeRooms.get(room_id);
+    if (liveGame && !liveGame.finished) continue;
+
+    try {
+      const result = await withTx(async (client) => {
+        const selectCols = hasBucketCols
+          ? 'id, room_id, player_1, player_2, stake_amount, status, winner_id, bonus_used_p1, bonus_used_p2, withdrawable_used_p1, withdrawable_used_p2'
+          : 'id, room_id, player_1, player_2, stake_amount, status, winner_id';
+
+        const { rows } = await client.query(`
+          SELECT ${selectCols}
+          FROM rps_games
+          WHERE id = $1
+            AND status = 'active'
+            AND winner_id IS NULL
+            AND created_at < NOW() - INTERVAL '30 MINUTES'
+          FOR UPDATE
+        `, [id]);
+        if (!rows.length) return null;
+        const row = rows[0];
+
+        // Extra guard: never refund a match that already has a non-FAILED payout ledger entry
+        const paidRes = await client.query(
+          `SELECT 1 FROM wallet_transactions WHERE idempotency_key = $1 AND status <> 'FAILED' LIMIT 1`,
+          [`rps_payout:${row.room_id}`]
+        );
+        if (paidRes.rowCount > 0) return null;
+
+        // Status-guarded claim inside the same transaction
+        const claimRes = await client.query(`
+          UPDATE rps_games
+          SET status = 'refunded', finished_at = NOW()${hasUpdatedAt ? ', updated_at = NOW()' : ''}
+          WHERE id = $1 AND status = 'active'
+          RETURNING id
+        `, [id]);
+        if (!claimRes.rowCount) return null;
+
+        const stakeAmount = Math.round(Number(row.stake_amount || 0));
+        if (stakeAmount > 0) {
+          const players = [
+            {
+              userId: row.player_1,
+              bonus: hasBucketCols ? Number(row.bonus_used_p1 || 0) : 0,
+              wdUsed: hasBucketCols ? Number(row.withdrawable_used_p1 || 0) : 0,
+            },
+            {
+              userId: row.player_2,
+              bonus: hasBucketCols ? Number(row.bonus_used_p2 || 0) : 0,
+              wdUsed: hasBucketCols ? Number(row.withdrawable_used_p2 || 0) : 0,
+            },
+          ];
+
+          for (const p of players) {
+            if (!p.userId) continue;
+            // Same deterministic idempotencyKey as rpsSocketHandler.refundBothPlayers
+            const { inserted } = await ledgerFirstCredit(client, {
+              userId: p.userId,
+              txType: 'REFUND',
+              amount: stakeAmount,
+              status: 'COMPLETED',
+              idempotencyKey: `rps_refund:${row.room_id}:${p.userId}`,
+              provider: 'RPS',
+              meta: { gameId: row.id, roomId: row.room_id, reason: 'RPS crash recovery refund' },
+            });
+            if (!inserted) continue;
+
+            await client.query(`
+              UPDATE wallets
+              SET available_balance = available_balance + $1,
+                  bonus_balance = bonus_balance + $2,
+                  withdrawable_balance = withdrawable_balance + $3,
+                  updated_at = NOW()
+              WHERE user_id = $4::uuid
+            `, [stakeAmount, p.bonus, p.wdUsed, p.userId]);
+          }
+        }
+
+        return { p1: row.player_1, p2: row.player_2, roomId: row.room_id };
+      });
+
+      if (result) {
+        cleaned++;
+        if (liveGame && liveGame.finished) cleanupRoom(room_id);
+        for (const uid of [result.p1, result.p2]) {
+          if (!uid) continue;
+          redis.get(`in_game:${uid}`).then((v) => {
+            if (v === 'rps') redis.del(`in_game:${uid}`).catch(() => {});
+          }).catch(() => {});
+        }
+      }
+    } catch (rpsErr) {
+      console.error(`[CRON] RPS crash recovery failed for ${id} (other games unaffected):`, rpsErr.message);
+    }
+  }
+
+  return cleaned;
+}
 
 function initCron() {
   console.log('[CRON] Initializing background scheduler...');
@@ -73,6 +204,11 @@ function initCron() {
         } catch (gameErr) {
           console.error(`[CRON] Ghost cleanup failed for game ${id} (other games unaffected):`, gameErr.message);
         }
+      }
+
+      const rpsCleaned = await recoverStuckRpsGames();
+      if (rpsCleaned > 0) {
+        console.log(`[CRON] Crash-recovered & refunded ${rpsCleaned} stuck RPS game(s).`);
       }
 
       if (cleaned > 0) {
@@ -149,4 +285,4 @@ function initCron() {
   console.log('[CRON] Scheduler active.');
 }
 
-module.exports = { initCron };
+module.exports = { initCron, recoverStuckRpsGames };

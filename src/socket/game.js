@@ -8,6 +8,7 @@ const { creditPrize } = require('../models/payments.service')
 const { recordFriendship } = require('../services/friendService');
 const { getUserActiveGame, registerActiveGameProviders } = require('../services/activeGameService');
 const { getUserBanState } = require('../middleware/Auth');
+const { checkGameplayFeatureAccess } = require('../middleware/Feature');
 
 // ---- Debug helpers -------------------------------------------------
 // Opt-in only. Previously defaulted ON whenever NODE_ENV !== 'production', which floods
@@ -247,8 +248,22 @@ function removeUserSocket(userId, socketId) {
 
 function isUserOnline(userId) {
   if (!userId) return false;
-  const set = userSockets.get(String(userId)) || userSockets.get(userId);
-  return Boolean(set && set.size > 0);
+  const uid = String(userId);
+  const set = userSockets.get(uid) || userSockets.get(userId);
+  if (set && set.size > 0) {
+    if (!globalIo?.sockets?.sockets) return true;
+    for (const sid of Array.from(set)) {
+      const sock = globalIo.sockets.sockets.get(sid);
+      if (sock && !sock.disconnected) return true;
+      set.delete(sid);
+    }
+    if (set.size === 0) userSockets.delete(uid);
+  }
+  if (globalIo?.sockets?.adapter?.rooms) {
+    const room = globalIo.sockets.adapter.rooms.get(userRoom(uid));
+    if (room && room.size > 0) return true;
+  }
+  return false;
 }
 
 function findSocketByUser(io, userId) {
@@ -1003,6 +1018,33 @@ async function sweepStuckGames(io) {
   }
 }
 
+async function cancelCountdownAndRefund(io, matchId, reason = "countdown_disconnect") {
+  const g = activeGames.get(matchId);
+  if (!g || g.finished || g.status !== "countdown") return false;
+
+  if (g.players?.X) redis.del(`in_game:${g.players.X}`).catch(() => {});
+  if (g.players?.O) redis.del(`in_game:${g.players.O}`).catch(() => {});
+
+  try {
+    await finishAndPayout(matchId, "refund", null, 0);
+  } catch (err) {
+    console.error(`[MM] Countdown disconnect refund failed for match ${matchId}:`, err.message);
+  }
+
+  io.to(matchId).emit("error", {
+    code: "GAME_EXPIRED",
+    message: "Game expired or refunded due to player disconnect.",
+  });
+  io.to(matchId).emit("game_stuck_cleanup", {
+    matchId,
+    reason,
+    message: "Game was cancelled due to player disconnect before start. Funds have been refunded.",
+  });
+
+  cleanupGame(matchId);
+  return true;
+}
+
 // schedule actual game start after PRE_MATCH_DELAY_MS
 function scheduleGameStart(io, matchId, delayMs = PRE_MATCH_DELAY_MS) {
   const game = activeGames.get(matchId);
@@ -1017,29 +1059,14 @@ function scheduleGameStart(io, matchId, delayMs = PRE_MATCH_DELAY_MS) {
   if (game.startTimeout) clearTimeout(game.startTimeout);
   game.startTimeout = setTimeout(async () => {
     const g = activeGames.get(matchId);
-    if (!g) return;
+    if (!g || g.finished || g.status !== "countdown") return;
 
-    // ✅ PREVENT GHOST MATCHES: Check if both players are still connected
+    // Cancel and refund both if either player disconnected during the 3s countdown
     const sX = g.sockets.X;
     const sO = g.sockets.O;
     if (!sX || !sO || sX.disconnected || sO.disconnected) {
-      logAlways(`[MM] Ghost Match Cleaning matchId=${matchId}: X disconnected? ${!sX || sX.disconnected}, O disconnected? ${!sO || sO.disconnected}`);
-
-      const loserSymbol = (!sX || sX.disconnected) ? "X" : "O";
-      const winnerSymbol = (loserSymbol === "X" ? "O" : "X");
-      const winnerId = g.players[winnerSymbol];
-      const { prize } = calculatePrize(g.betAmount);
-
-      if (winnerId) {
-        await finishAndPayout(matchId, winnerSymbol, winnerId, prize);
-        io.to(matchId).emit("game_won", {
-          winnerSymbol,
-          winnerId,
-          reason: "opponent_left",
-          prizeAmount: Number(prize)
-        });
-      }
-      cleanupGame(matchId);
+      logAlways(`[MM] Countdown Disconnect Refund matchId=${matchId}: X disconnected? ${!sX || sX.disconnected}, O disconnected? ${!sO || sO.disconnected}`);
+      await cancelCountdownAndRefund(io, matchId, "countdown_disconnect");
       return;
     }
 
@@ -1476,6 +1503,14 @@ function setupGameSocket(io) {
         if (banState.banned) {
           if (typeof ack === "function") ack({ ok: false, error: "ACCOUNT_BANNED", ban_type: banState.ban_type, banned_until: banState.banned_until });
           socket.emit("error", { code: "ACCOUNT_BANNED", message: "Your account is banned from playing games." });
+          return;
+        }
+
+        // Maintenance / matchmaking feature lock check (admins & maintenance bypass)
+        const mmAccess = await checkGameplayFeatureAccess(userId, 'feature_matchmaking', decoded.role);
+        if (!mmAccess.allowed) {
+          if (typeof ack === "function") ack({ ok: false, error: mmAccess.code, message: mmAccess.message });
+          socket.emit("error", { code: mmAccess.code, message: mmAccess.message });
           return;
         }
 
@@ -2489,6 +2524,13 @@ function setupGameSocket(io) {
         const isLookupOnly = safeBet <= 0;
         const gameType = (rawGameType === 'rps') ? 'rps' : 'xo';
 
+        if (!isLookupOnly) {
+          const fmAccess = await checkGameplayFeatureAccess(senderId, 'feature_friend_match', decoded.role);
+          if (!fmAccess.allowed) {
+            return socket.emit("friend_invite_result", { ok: false, reason: fmAccess.code.toLowerCase(), message: fmAccess.message });
+          }
+        }
+
         // Validate bet only when actually sending an invite (not lookup)
         if (!isLookupOnly && (!Number.isFinite(safeBet) || safeBet <= 0)) {
           return socket.emit("friend_invite_result", { ok: false, reason: "invalid_bet" });
@@ -2883,14 +2925,16 @@ function setupGameSocket(io) {
       if (game.reconnectTimeout) clearTimeout(game.reconnectTimeout);
 
       game.reconnectTimeout = setTimeout(async () => {
-        if (!activeGames.has(matchId)) return;
+        const gNow = activeGames.get(matchId);
+        if (!gNow || gNow.finished) return;
+        if (await cancelCountdownAndRefund(io, matchId, "countdown_disconnect")) return;
         const opponentSymbol = symbol === "X" ? "O" : "X";
-        const winnerId = game.players[opponentSymbol];
-        const { prize } = calculatePrize(game.betAmount); // use room-specific cut
+        const winnerId = gNow.players[opponentSymbol];
+        const { prize } = calculatePrize(gNow.betAmount); // use room-specific cut
         await finishAndPayout(matchId, opponentSymbol, winnerId, prize).catch(err =>
           console.error("finishAndPayout forfeit err:", err)
         );
-        emitToUser(io, game.players[opponentSymbol], "opponent_forfeited");
+        emitToUser(io, gNow.players[opponentSymbol], "opponent_forfeited");
         cleanupGame(matchId);
       }, RECONNECT_GRACE);
     });
@@ -2934,8 +2978,13 @@ function setupGameSocket(io) {
     });
 
     // === EMOJI: Send emoji to opponent ================================
+    const ALLOWED_XO_EMOJIS = new Set(["😂", "🔥", "👏", "😮", "😎", "👍", "😭", "🤯", "😡", "🎉"]);
     socket.on("send_emoji", ({ matchId, emoji }) => {
-      socket.to(matchId).emit("emoji_received", { emoji });
+      if (!matchId || typeof emoji !== "string" || !ALLOWED_XO_EMOJIS.has(emoji)) return;
+      const now = Date.now();
+      if (now - (socket.data?.lastEmojiAt || 0) < 700) return;
+      socket.data = { ...(socket.data || {}), lastEmojiAt: now };
+      socket.to(matchId).emit("emoji_received", { emoji, senderId: socket.data?.userId });
     });
 
     // === REMATCH: Receiver answers (accept/decline) ===================

@@ -150,7 +150,7 @@ async function enrichUserWithSpinStatus(viewerId, userObj, options = {}) {
 }
 
 /**
- * Get list of friends for a user, sorted by most recently added.
+ * Get list of friends added/followed by a user, sorted by most recently added.
  */
 async function getFriendsList(userId, isOnlineFn, options = {}) {
   if (!userId) return [];
@@ -162,7 +162,11 @@ async function getFriendsList(userId, isOnlineFn, options = {}) {
          u.display_name, 
          u.avatar,
          uf.source,
-         uf.created_at
+         uf.created_at,
+         EXISTS (
+           SELECT 1 FROM user_friends rev
+           WHERE rev.user_id = uf.friend_id AND rev.friend_id = $1
+         ) AS follows_back
        FROM user_friends uf
        JOIN users u ON uf.friend_id = u.id
        WHERE uf.user_id = $1
@@ -180,6 +184,7 @@ async function getFriendsList(userId, isOnlineFn, options = {}) {
         source: r.source,
         created_at: r.created_at,
         is_friend: true,
+        follows_back: Boolean(r.follows_back),
         is_online: isOnline,
       };
     });
@@ -192,8 +197,50 @@ async function getFriendsList(userId, isOnlineFn, options = {}) {
 }
 
 /**
+ * Get users who added/followed this user and have not yet been added back.
+ */
+async function getFollowersList(userId) {
+  if (!userId) return [];
+  try {
+    const { rows } = await pool.query(
+      `SELECT
+         u.id,
+         u.username,
+         u.display_name,
+         u.avatar,
+         uf.source,
+         uf.created_at
+       FROM user_friends uf
+       JOIN users u ON uf.user_id = u.id
+       WHERE uf.friend_id = $1
+         AND NOT EXISTS (
+           SELECT 1 FROM user_friends my
+           WHERE my.user_id = $1 AND my.friend_id = uf.user_id
+         )
+       ORDER BY uf.created_at DESC`,
+      [userId]
+    );
+
+    return rows.map((r) => ({
+      id: r.id,
+      username: r.username,
+      display_name: r.display_name || r.username,
+      avatar: r.avatar,
+      source: r.source,
+      created_at: r.created_at,
+      is_friend: false,
+      is_follower: true,
+      is_online: false,
+    }));
+  } catch (err) {
+    console.error("[FRIEND_SERVICE] getFollowersList error:", err.message);
+    return [];
+  }
+}
+
+/**
  * Search users by username or display name, showing whether they are already a friend,
- * their online status, and active-game / Spin invite / friend-request flags.
+ * a follower waiting to be added back, their online status, and active-game flags.
  */
 async function searchUsersForFriendship(userId, queryText, isOnlineFn, options = {}) {
   if (!userId) return [];
@@ -213,25 +260,31 @@ async function searchUsersForFriendship(userId, queryText, isOnlineFn, options =
          EXISTS (
            SELECT 1 FROM user_friends uf 
            WHERE uf.user_id = $1 AND uf.friend_id = u.id
-         ) AS is_friend
+         ) AS is_friend,
+         EXISTS (
+           SELECT 1 FROM user_friends uf2
+           WHERE uf2.user_id = u.id AND uf2.friend_id = $1
+         ) AS is_follower
        FROM users u
        WHERE u.id != $1
          AND (LOWER(u.username) LIKE LOWER($2) OR LOWER(COALESCE(u.display_name, '')) LIKE LOWER($2))
-       ORDER BY is_friend DESC, u.username ASC
+       ORDER BY is_friend DESC, is_follower DESC, u.username ASC
        LIMIT 30`,
       [userId, searchPattern]
     );
 
+    const includeOnline = Boolean(options?.includeOnline);
     const baseList = rows.map((r) => {
       const isFriend = Boolean(r.is_friend);
-      // Privacy protection: only show real-time presence to mutual friends, never to strangers
-      const isOnline = isOnlineFn && isFriend ? Boolean(isOnlineFn(r.id)) : false;
+      // Show live presence to friends or when explicitly querying for match-invite matchmaking
+      const isOnline = isOnlineFn && (isFriend || includeOnline) ? Boolean(isOnlineFn(r.id)) : false;
       return {
         id: r.id,
         username: r.username,
         display_name: r.display_name || r.username,
         avatar: r.avatar,
         is_friend: isFriend,
+        is_follower: Boolean(r.is_follower),
         is_online: isOnline,
       };
     });
@@ -243,8 +296,38 @@ async function searchUsersForFriendship(userId, queryText, isOnlineFn, options =
   }
 }
 
+async function resolveSenderMeta(userId) {
+  const { rows } = await pool.query(
+    `SELECT id, username, display_name, avatar, raw_user_meta_data FROM users WHERE id = $1 LIMIT 1`,
+    [String(userId)]
+  );
+  if (!rows.length) return { handle: "Player", name: "Player", avatar: null, gender: null };
+  const row = rows[0];
+  let meta = row.raw_user_meta_data || {};
+  if (typeof meta === "string") {
+    try { meta = JSON.parse(meta) || {}; } catch { meta = {}; }
+  }
+  const colRes = await pool.query(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'gender'`
+  ).catch(() => ({ rows: [] }));
+  let gender = meta.gender || null;
+  if (colRes.rows.length > 0 && !gender) {
+    const gRes = await pool.query(`SELECT gender FROM users WHERE id = $1`, [String(userId)]).catch(() => ({ rows: [] }));
+    gender = gRes.rows[0]?.gender || null;
+  }
+  const handle = row.username || row.display_name || "Player";
+  return {
+    handle,
+    username: row.username || null,
+    name: row.display_name || row.username || "Player",
+    avatar: row.avatar || null,
+    gender: gender ? String(gender).toLowerCase() : null,
+  };
+}
+
 /**
- * Add a friend manually by friendId or username (kept for XO RoomSheet backwards compatibility).
+ * Add/follow a friend manually (directed userId -> friend.id).
+ * Sends a notification to the target telling them to add the user back if not yet mutual.
  */
 async function addFriendManual(userId, friendIdOrUsername, isOnlineFn) {
   if (!userId || !friendIdOrUsername) throw new Error("MISSING_PARAMS");
@@ -257,17 +340,83 @@ async function addFriendManual(userId, friendIdOrUsername, isOnlineFn) {
     throw new Error("CANNOT_ADD_SELF");
   }
 
-  await recordFriendship(userId, friend.id, "manual");
+  const uId = String(userId);
+  const fId = String(friend.id);
+
+  const insertRes = await pool.query(
+    `INSERT INTO user_friends (user_id, friend_id, source)
+     VALUES ($1, $2, 'manual')
+     ON CONFLICT (user_id, friend_id) DO NOTHING
+     RETURNING id`,
+    [uId, fId]
+  );
+  const newlyAdded = insertRes.rowCount > 0;
+
+  const reverseRes = await pool.query(
+    `SELECT 1 FROM user_friends WHERE user_id = $1 AND friend_id = $2 LIMIT 1`,
+    [fId, uId]
+  );
+  const followsBack = reverseRes.rowCount > 0;
+
+  let followerNotice = null;
+  if (newlyAdded && !followsBack) {
+    try {
+      const sender = await resolveSenderMeta(uId);
+      const pronoun = sender.gender === "male" ? "him" : (sender.gender === "female" ? "her" : "them");
+      const title = "New follower";
+      const message = `${sender.name} (@${sender.handle}) added you as a friend. Add ${pronoun} back too.`;
+      const meta = {
+        action: "add_back",
+        fromUserId: uId,
+        fromUsername: sender.username,
+        fromDisplayName: sender.name,
+        fromAvatar: sender.avatar,
+        fromGender: sender.gender,
+      };
+      await pool.query(
+        `INSERT INTO notifications (user_id, type, title, message, meta)
+         VALUES ($1, 'friend_follow', $2, $3, $4::jsonb)`,
+        [fId, title, message, JSON.stringify(meta)]
+      );
+      followerNotice = { targetUserId: fId, title, message, meta };
+    } catch (notifErr) {
+      console.warn("[FRIEND_SERVICE] follower notification skipped:", notifErr.message);
+    }
+  }
 
   const isOnline = isOnlineFn ? Boolean(isOnlineFn(friend.id)) : false;
-  return {
+  const result = {
     id: friend.id,
     username: friend.username,
     display_name: friend.display_name || friend.username,
     avatar: friend.avatar,
     is_friend: true,
+    follows_back: followsBack,
     is_online: isOnline,
   };
+  if (followerNotice) {
+    Object.defineProperty(result, "_followerNotice", { value: followerNotice, enumerable: false });
+  }
+  return result;
+}
+
+/**
+ * Remove a friend from the current user's friends list (directed edge only).
+ */
+async function removeFriendManual(userId, friendIdOrUsername) {
+  if (!userId || !friendIdOrUsername) throw new Error("MISSING_PARAMS");
+  const target = await resolveUserByIdOrUsername(friendIdOrUsername);
+  if (!target) {
+    throw new Error("USER_NOT_FOUND");
+  }
+  if (String(target.id) === String(userId)) {
+    throw new Error("CANNOT_REMOVE_SELF");
+  }
+  const delRes = await pool.query(
+    `DELETE FROM user_friends WHERE user_id = $1 AND friend_id = $2 RETURNING friend_id`,
+    [String(userId), String(target.id)]
+  );
+  return { removed: delRes.rowCount > 0, targetId: String(target.id) };
 }
 
 /**
@@ -535,8 +684,10 @@ module.exports = {
   areUsersFriends,
   resolveUserByIdOrUsername,
   getFriendsList,
+  getFollowersList,
   searchUsersForFriendship,
   addFriendManual,
+  removeFriendManual,
   // Spin invite & friend-request state/rules
   MAX_REJECTIONS_PER_ROUND,
   spinInvites,

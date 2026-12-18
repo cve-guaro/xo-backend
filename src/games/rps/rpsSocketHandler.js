@@ -740,6 +740,13 @@ function setupRPSSocket(io) {
           return ack?.({ ok: false, error: 'ALREADY_IN_GAME' });
         }
 
+        // Maintenance / matchmaking feature lock check (admins & maintenance bypass)
+        const { checkGameplayFeatureAccess } = require('../../middleware/Feature');
+        const rpsAccess = await checkGameplayFeatureAccess(userId, 'feature_matchmaking');
+        if (!rpsAccess.allowed) {
+          return ack?.({ ok: false, error: rpsAccess.code, message: rpsAccess.message });
+        }
+
         // Enqueue / match (pruning disconnected ghost entries in queue)
         const result = enqueue(userId, socket.id, stakeAmount, (queuedSocketId, queuedUserId) => {
           const qs = io?.sockets?.sockets?.get(queuedSocketId);
@@ -935,6 +942,51 @@ function setupRPSSocket(io) {
         });
       } catch (err) {
         console.error(`${LOG_PREFIX} rps:sync error:`, err.message);
+        ack?.({ ok: false, error: err.message });
+      }
+    });
+
+    // ── rps:send_emoji ─────────────────────────────────────────────────
+    const ALLOWED_RPS_EMOJIS = new Set(['🔥', '😂', '👏', '😮', '😎']);
+    socket.on('rps:send_emoji', ({ roomId, emoji, token: payloadToken }, ack) => {
+      try {
+        let userId = socket.data?.userId || rpsSocketUsers.get(socket.id);
+        const token = payloadToken || socket.handshake?.auth?.token;
+        if (!userId && token) {
+          try {
+            const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+            userId = String(decoded.sub || decoded.userId || decoded.id);
+          } catch (_) {}
+        }
+        if (!userId) return ack?.({ ok: false, error: 'AUTH_REQUIRED' });
+        if (typeof emoji !== 'string' || !ALLOWED_RPS_EMOJIS.has(emoji)) {
+          return ack?.({ ok: false, error: 'INVALID_EMOJI' });
+        }
+
+        const game = getRoom(roomId) || getRoom(getPlayerRoomId(userId));
+        if (!game) return ack?.({ ok: false, error: 'ROOM_NOT_FOUND' });
+
+        const isP1 = String(game.player1Id) === String(userId);
+        const isP2 = String(game.player2Id) === String(userId);
+        if (!isP1 && !isP2) return ack?.({ ok: false, error: 'NOT_IN_ROOM' });
+
+        const now = Date.now();
+        if (now - (socket.data?.lastRpsEmojiAt || 0) < 700) {
+          return ack?.({ ok: false, error: 'COOLDOWN' });
+        }
+        socket.data = { ...(socket.data || {}), lastRpsEmojiAt: now };
+
+        const oppId = isP1 ? game.player2Id : game.player1Id;
+        const payload = { roomId: game.roomId, senderId: String(userId), emoji };
+        const oppSock = findSocket(io, oppId);
+        if (oppSock) {
+          oppSock.emit('rps:emoji_received', payload);
+        } else {
+          socket.to(game.roomId).emit('rps:emoji_received', payload);
+        }
+        ack?.({ ok: true });
+      } catch (err) {
+        console.error(`${LOG_PREFIX} rps:send_emoji error:`, err.message);
         ack?.({ ok: false, error: err.message });
       }
     });

@@ -102,7 +102,7 @@ router.post('/promocodes/redeem', auth, async (req, res) => {
     return res.json({ ok: true, ...result });
   } catch (err) {
     const msg = String(err.message || '');
-    const validationErrors = ['INVALID_CODE', 'ALREADY_REDEEMED', 'ONLY_FOR_NEW_USERS'];
+    const validationErrors = ['INVALID_CODE', 'ALREADY_REDEEMED', 'ONLY_FOR_NEW_USERS', 'USAGE_LIMIT_REACHED'];
 
     if (validationErrors.includes(msg)) {
       console.log(`[PROMOCODE_REDEEM_FAIL] User ${req.user.id} code "${code}": ${msg}`);
@@ -111,7 +111,8 @@ router.post('/promocodes/redeem', auth, async (req, res) => {
       const errorMap = {
         'INVALID_CODE': 'Promo code not found',
         'ALREADY_REDEEMED': 'You have already used this promo code',
-        'ONLY_FOR_NEW_USERS': 'This gift is only for new users'
+        'ONLY_FOR_NEW_USERS': 'This gift is only for new users',
+        'USAGE_LIMIT_REACHED': 'Promo code usage limit reached'
       };
       
       return res.status(status).json({ error: errorMap[msg] || msg, code: msg });
@@ -189,19 +190,26 @@ router.get('/me', auth, async (req, res) => {
     const totalWins = Number(st.xo_wins || 0) + Number(st.spin_wins || 0) + Number(st.rps_wins || 0);
 
     let accomplishments = [];
+    let userMeta = {};
     try {
       if (user.raw_user_meta_data) {
-        accomplishments = typeof user.raw_user_meta_data === 'string'
-          ? (JSON.parse(user.raw_user_meta_data)?.accomplishments || [])
-          : (user.raw_user_meta_data.accomplishments || []);
+        userMeta = typeof user.raw_user_meta_data === 'string'
+          ? (JSON.parse(user.raw_user_meta_data) || {})
+          : (user.raw_user_meta_data || {});
+        accomplishments = userMeta.accomplishments || [];
       }
     } catch (_) {}
+
+    const resolvedAge = user.age ?? userMeta.age ?? null;
+    const resolvedGender = user.gender ?? userMeta.gender ?? null;
 
     return res.json({
       id: user.id,
       username: user.username,
       number: user.number,
       avatar: user.avatar,
+      age: resolvedAge !== null && resolvedAge !== undefined ? Number(resolvedAge) : null,
+      gender: resolvedGender || null,
       new_user: user.new_user ?? true,
       display_name: user.display_name,
       role: user.role || 'user',

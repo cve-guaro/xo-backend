@@ -7,6 +7,7 @@ const axios = require("axios");
 const crypto = require("crypto");
 const { pool, withTx, redis, invalidateGlobalSettingCache } = require('../db/index');
 const { adminAuth, superAdminAuth, extractBanState } = require('../middleware/Auth');
+const { clearAllMaintenanceCaches } = require('../middleware/Feature');
 const { getChapaBalance } = require('../models/Chapa');
 const { settleWithdrawal } = require('../models/settleWithdrawal');
 const { CHAPA } = require('../env');
@@ -15,6 +16,8 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { emitToUserEvent, finishAndPayout, userSockets } = require('../socket/game');
+const { adminAction } = require('../utils/adminAction');
+const { SETTING_KEYS } = require('../../../shared/settingKeys');
 
 
 const router = express.Router();
@@ -96,17 +99,27 @@ function hasQuickAdminUnlockAccess(reqUser) {
   const isGuest5TestAdmin = process.env.ENABLE_TEST_LOGIN !== 'false' &&
     userPhone === '251900000005' &&
     (reqUser?.role === 'admin' || reqUser?.role === 'superadmin');
+  const isGuest6TestMaintenance = process.env.ENABLE_TEST_LOGIN !== 'false' &&
+    userPhone === '251900000006' &&
+    (reqUser?.role === 'maintenance' || reqUser?.role === 'maintenance_admin');
+  const isGuest7TestSuperAdmin = process.env.ENABLE_TEST_LOGIN !== 'false' &&
+    userPhone === '251900000007' &&
+    reqUser?.role === 'superadmin';
   return (
     reqUser?.role === 'superadmin' ||
+    reqUser?.role === 'maintenance' ||
+    reqUser?.role === 'maintenance_admin' ||
     SUPER_ADMIN_NUMBERS.includes(userPhone) ||
     isGuest5TestAdmin ||
+    isGuest6TestMaintenance ||
+    isGuest7TestSuperAdmin ||
     String(reqUser?.username || '').toLowerCase().includes('yared') ||
     String(reqUser?.display_name || '').toLowerCase().includes('yared')
   );
 }
 
 // ──────────────────────────────────────────────
-// POST /admin/auth/quick-pass (Instant unlock for superadmin / yared / Guest 5 test admin)
+// POST /admin/auth/quick-pass (Instant unlock for superadmin / yared / Guest 5/6/7)
 // ──────────────────────────────────────────────
 router.post('/auth/quick-pass', async (req, res) => {
   try {
@@ -335,7 +348,13 @@ router.get('/settings', async (req, res) => {
 
 router.patch('/settings', async (req, res) => {
   // Security Protocols: only Simon can touch these
-  const restrictedKeys = ['system_emergency_lockout', 'mobile_app_lockout', 'maintenance_mode', 'security_autoban', 'rooms_locked'];
+  const restrictedKeys = [
+    SETTING_KEYS.SYSTEM_EMERGENCY_LOCKOUT,
+    SETTING_KEYS.MOBILE_APP_LOCKOUT,
+    SETTING_KEYS.MAINTENANCE_MODE,
+    'security_autoban',
+    SETTING_KEYS.ROOMS_LOCKED,
+  ];
   const isEditingRestricted = Object.keys(req.body).some(k => restrictedKeys.includes(k));
 
   if (isEditingRestricted) {
@@ -347,32 +366,24 @@ router.patch('/settings', async (req, res) => {
 
   try {
     const updates = req.body;
-    for (const [key, value] of Object.entries(updates)) {
-      if (key === 'welcome_bonus_active') {
-        const valStr = value === true || value === 'true';
-        const amt = updates.welcome_bonus_amount ? Number(updates.welcome_bonus_amount) : 10;
-        await pool.query(`INSERT INTO bonus_audit_logs (action, amount, admin_user) VALUES ($1, $2, $3)`, [valStr ? 'ON' : 'OFF', amt, req.user?.phone_number || req.user?.id || 'admin']);
-      }
-      await pool.query(`
-        INSERT INTO global_settings (key, value) VALUES ($1, $2::jsonb)
-        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-      `, [key, JSON.stringify(value)]);
-    }
-    // ─── CRITICAL: Flush all lockdown/feature caches so changes take effect INSTANTLY ───
-    await Promise.all([
-      redis.del('system_lockdown_status'),
-      redis.del('feature_status_system_emergency_lockout'),
-      redis.del('feature_status_mobile_app_lockout'),
-      redis.del('feature_status_rooms_locked'),
-    ]).catch(() => {});
-
-    // Flush settings cache keys (both Redis and In-Memory)
-    for (const key of Object.keys(updates)) {
-      await redis.del(`global_setting:${key}`).catch(() => {});
-      invalidateGlobalSettingCache(key);
+    if (Object.prototype.hasOwnProperty.call(updates, SETTING_KEYS.WELCOME_BONUS_ACTIVE)) {
+      const value = updates[SETTING_KEYS.WELCOME_BONUS_ACTIVE];
+      const valStr = value === true || value === 'true';
+      const amt = updates[SETTING_KEYS.WELCOME_BONUS_AMOUNT] ? Number(updates[SETTING_KEYS.WELCOME_BONUS_AMOUNT]) : 10;
+      await pool.query(
+        `INSERT INTO bonus_audit_logs (action, amount, admin_user) VALUES ($1, $2, $3)`,
+        [valStr ? 'ON' : 'OFF', amt, req.user?.phone_number || req.user?.id || 'admin']
+      );
     }
 
-    await logAdminAction(req.user.id, 'updated_global_settings', null, updates);
+    await adminAction(updates, null, null, {
+      audit: {
+        adminId: req.user.id,
+        action: 'updated_global_settings',
+        targetId: null,
+        details: updates,
+      },
+    });
     return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to fetch settings' });
@@ -381,16 +392,23 @@ router.patch('/settings', async (req, res) => {
 
 router.post('/giveaway/reset', async (req, res) => {
   try {
-    const { rows } = await pool.query(`SELECT value FROM global_settings WHERE key = 'current_giveaway_version'`);
+    const { rows } = await pool.query(`SELECT value FROM global_settings WHERE key = $1`, [SETTING_KEYS.CURRENT_GIVEAWAY_VERSION]);
     let currentVersion = rows.length ? Number(rows[0].value) : 0;
     const newVersion = currentVersion + 1;
     
-    await pool.query(`
-      INSERT INTO global_settings (key, value) VALUES ('current_giveaway_version', $1::jsonb)
-      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
-    `, [JSON.stringify(newVersion)]);
-    
-    await logAdminAction(req.user.id, 'reset_giveaway_version', null, { version: newVersion });
+    await adminAction(
+      { [SETTING_KEYS.CURRENT_GIVEAWAY_VERSION]: newVersion },
+      null,
+      null,
+      {
+        audit: {
+          adminId: req.user.id,
+          action: 'reset_giveaway_version',
+          targetId: null,
+          details: { version: newVersion },
+        },
+      }
+    );
     return res.json({ ok: true, newVersion });
   } catch (err) {
     console.error('[GIVEAWAY_RESET_ERR]', err);
@@ -3012,7 +3030,17 @@ router.get('/maintenance/settings', async (req, res) => {
     if (!['superadmin', 'maintenance_admin', 'maintenance'].includes(req.user.role)) {
       return res.status(403).json({ error: 'Permission denied' });
     }
-    const { rows } = await pool.query("SELECT key, value FROM global_settings WHERE key LIKE 'feature_%' OR key IN ('system_emergency_lockout', 'lockdown_whitelist', 'leaderboard_enabled', 'mobile_app_lockout')");
+    const { rows } = await pool.query(
+      `SELECT key, value FROM global_settings
+       WHERE key LIKE 'feature_%' OR key = ANY($1::text[])`,
+      [[
+        SETTING_KEYS.SYSTEM_EMERGENCY_LOCKOUT,
+        SETTING_KEYS.LOCKDOWN_WHITELIST,
+        SETTING_KEYS.LEADERBOARD_ENABLED,
+        SETTING_KEYS.MOBILE_APP_LOCKOUT,
+        SETTING_KEYS.MAINTENANCE_MODE,
+      ]]
+    );
     const settings = {};
     rows.forEach(r => settings[r.key] = r.value);
     res.json(settings);
@@ -3029,15 +3057,21 @@ router.post('/maintenance/settings', async (req, res) => {
     }
     const { key, value } = req.body;
     if (!key) return res.status(400).json({ error: 'Missing key' });
-    
-    await pool.query(
-      `INSERT INTO global_settings (key, value) VALUES ($1, $2::jsonb) 
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-      [key, JSON.stringify(value)]
+
+    await adminAction(
+      { [key]: value },
+      null,
+      null,
+      {
+        audit: {
+          adminId: req.user.id,
+          action: 'updated_maintenance_setting',
+          targetId: null,
+          details: { key, value },
+        },
+      }
     );
-    const { invalidateGlobalSettingCache } = require('../db/index');
-    invalidateGlobalSettingCache(key);
-    res.json({ ok: true });
+    res.json({ ok: true, key, value });
   } catch (err) {
     console.error('[ADMIN] POST /maintenance/settings err', err);
     res.status(500).json({ error: 'Failed to update maintenance settings' });
@@ -3052,16 +3086,24 @@ router.post('/maintenance/whitelist', async (req, res) => {
     const { identifier } = req.body; // Phone number or username
     if (!identifier) return res.status(400).json({ error: 'Missing identifier' });
     
-    const { rows } = await pool.query("SELECT value FROM global_settings WHERE key = 'lockdown_whitelist'");
+    const { rows } = await pool.query("SELECT value FROM global_settings WHERE key = $1", [SETTING_KEYS.LOCKDOWN_WHITELIST]);
     let whitelist = rows.length > 0 ? rows[0].value : [];
     if (!Array.isArray(whitelist)) whitelist = [];
     
     if (!whitelist.includes(identifier)) {
       whitelist.push(identifier);
-      await pool.query(
-        `INSERT INTO global_settings (key, value) VALUES ('lockdown_whitelist', $1::jsonb) 
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-        [JSON.stringify(whitelist)]
+      await adminAction(
+        { [SETTING_KEYS.LOCKDOWN_WHITELIST]: whitelist },
+        null,
+        null,
+        {
+          audit: {
+            adminId: req.user.id,
+            action: 'added_lockdown_whitelist',
+            targetId: null,
+            details: { identifier },
+          },
+        }
       );
     }
     res.json({ ok: true, whitelist });
@@ -3079,14 +3121,23 @@ router.post('/maintenance/whitelist/remove', async (req, res) => {
     const { identifier } = req.body;
     if (!identifier) return res.status(400).json({ error: 'Missing identifier' });
     
-    const { rows } = await pool.query("SELECT value FROM global_settings WHERE key = 'lockdown_whitelist'");
+    const { rows } = await pool.query("SELECT value FROM global_settings WHERE key = $1", [SETTING_KEYS.LOCKDOWN_WHITELIST]);
     let whitelist = rows.length > 0 ? rows[0].value : [];
     if (!Array.isArray(whitelist)) whitelist = [];
     
     whitelist = whitelist.filter(id => id !== identifier);
-    await pool.query(
-      `UPDATE global_settings SET value = $1::jsonb, updated_at = NOW() WHERE key = 'lockdown_whitelist'`,
-      [JSON.stringify(whitelist)]
+    await adminAction(
+      { [SETTING_KEYS.LOCKDOWN_WHITELIST]: whitelist },
+      null,
+      null,
+      {
+        audit: {
+          adminId: req.user.id,
+          action: 'removed_lockdown_whitelist',
+          targetId: null,
+          details: { identifier },
+        },
+      }
     );
     res.json({ ok: true, whitelist });
   } catch (err) {
@@ -3099,10 +3150,63 @@ router.post('/maintenance/whitelist/remove', async (req, res) => {
 // Bulk SMS & Image Upload (Promotions)
 // ──────────────────────────────────────────────
 
+const { getPromoPopupAnalyticsMap } = require('../utils/promoAnalytics');
+
+async function emitActivePromoPopups(req) {
+  const activeRes = await pool.query(`
+    SELECT id, image_url, display_duration, starts_at, expires_at, is_active, created_at
+    FROM promo_popups
+    WHERE is_active = true
+      AND (starts_at IS NULL OR starts_at <= NOW())
+      AND (expires_at IS NULL OR expires_at > NOW())
+    ORDER BY created_at DESC
+  `);
+  const activePopups = activeRes.rows || [];
+  req.app.get('io')?.emit('promo_popup_updated', {
+    popups: activePopups,
+    popup: activePopups[0] || null,
+  });
+  return activePopups;
+}
+
 router.get('/promo-popup', async (req, res) => {
   try {
     const { rows } = await pool.query("SELECT * FROM promo_popups ORDER BY created_at DESC");
-    res.json({ ok: true, popups: rows });
+    const analyticsMap = await getPromoPopupAnalyticsMap(rows.map((r) => r.id));
+    const nowMs = Date.now();
+    const popups = rows.map((row) => {
+      const startsMs = row.starts_at ? new Date(row.starts_at).getTime() : null;
+      const expiresMs = row.expires_at ? new Date(row.expires_at).getTime() : null;
+      const isExpired = expiresMs !== null && expiresMs <= nowMs;
+      const isScheduled = Boolean(row.is_active) && !isExpired && startsMs !== null && startsMs > nowMs;
+      const state = isExpired ? 'expired' : !row.is_active ? 'paused' : isScheduled ? 'scheduled' : 'live';
+      return {
+        ...row,
+        state,
+        analytics: analyticsMap[String(row.id)] || {
+          views: 0,
+          uniqueUsers: 0,
+          totalAudience: 0,
+          reachPct: 0,
+          completed: 0,
+          dismissedEarly: 0,
+          completionRate: 0,
+          avgWatchSec: 0,
+          lastViewedAt: null,
+        },
+      };
+    });
+    res.json({
+      ok: true,
+      popups,
+      stats: {
+        total: popups.length,
+        live: popups.filter((p) => p.state === 'live').length,
+        scheduled: popups.filter((p) => p.state === 'scheduled').length,
+        paused: popups.filter((p) => p.state === 'paused').length,
+        expired: popups.filter((p) => p.state === 'expired').length,
+      },
+    });
   } catch (err) {
     console.error('[ADMIN] GET /promo-popup err', err);
     res.status(500).json({ error: 'Failed to fetch promo popups' });
@@ -3112,18 +3216,35 @@ router.get('/promo-popup', async (req, res) => {
 router.post('/promo-popup', async (req, res) => {
   try {
     const { image_url, display_duration, expires_at, starts_at, is_active } = req.body;
-    
-    // If activating a new popup, deactivate all others first
-    if (is_active) {
-      await pool.query(`UPDATE promo_popups SET is_active = false`);
+    if (!image_url || typeof image_url !== 'string' || !image_url.trim()) {
+      return res.status(400).json({ error: 'Image URL is required' });
+    }
+    const cleanDuration = Math.max(3, Math.min(60, Math.round(Number(display_duration) || 10)));
+    let cleanExpiresAt = null;
+    if (expires_at) {
+      const expDate = new Date(expires_at);
+      if (Number.isNaN(expDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid expiry date' });
+      }
+      cleanExpiresAt = expDate.toISOString();
+    }
+    let cleanStartsAt = null;
+    if (starts_at) {
+      const startDate = new Date(starts_at);
+      if (Number.isNaN(startDate.getTime())) {
+        return res.status(400).json({ error: 'Invalid start date' });
+      }
+      cleanStartsAt = startDate.toISOString();
     }
 
     const { rows } = await pool.query(`
       INSERT INTO promo_popups (image_url, display_duration, expires_at, starts_at, is_active)
       VALUES ($1, $2, $3, $4, $5)
       RETURNING *
-    `, [image_url, display_duration || 5, expires_at || null, starts_at || null, is_active || false]);
-    
+    `, [image_url.trim(), cleanDuration, cleanExpiresAt, cleanStartsAt, is_active !== undefined ? Boolean(is_active) : true]);
+
+    await req.app.get('clearPromoPopupCache')?.();
+    await emitActivePromoPopups(req);
     res.json({ ok: true, config: rows[0] });
   } catch (err) {
     console.error('[ADMIN] POST /promo-popup err', err);
@@ -3133,21 +3254,76 @@ router.post('/promo-popup', async (req, res) => {
 
 router.patch('/promo-popup/:id', async (req, res) => {
   try {
-    const { is_active } = req.body;
+    const { is_active, display_duration, expires_at, starts_at, image_url } = req.body;
     const { id } = req.params;
 
-    if (is_active) {
-      await pool.query(`UPDATE promo_popups SET is_active = false`);
+    const updates = [];
+    const params = [];
+    let idx = 1;
+
+    if (image_url !== undefined) {
+      if (typeof image_url !== 'string' || !image_url.trim()) {
+        return res.status(400).json({ error: 'Image URL cannot be empty' });
+      }
+      updates.push(`image_url = $${idx++}`);
+      params.push(image_url.trim());
     }
 
-    const { rows } = await pool.query(`
-      UPDATE promo_popups 
-      SET is_active = $1 
-      WHERE id = $2 
-      RETURNING *
-    `, [is_active, id]);
+    if (display_duration !== undefined) {
+      const num = Number(display_duration);
+      if (!Number.isFinite(num) || num < 3 || num > 60) {
+        return res.status(400).json({ error: 'Timer must be between 3 and 60 seconds' });
+      }
+      updates.push(`display_duration = $${idx++}`);
+      params.push(Math.round(num));
+    }
+
+    if (expires_at !== undefined) {
+      if (expires_at === null || expires_at === '') {
+        updates.push(`expires_at = $${idx++}`);
+        params.push(null);
+      } else {
+        const expDate = new Date(expires_at);
+        if (Number.isNaN(expDate.getTime())) {
+          return res.status(400).json({ error: 'Invalid expiry date' });
+        }
+        updates.push(`expires_at = $${idx++}`);
+        params.push(expDate.toISOString());
+      }
+    }
+
+    if (starts_at !== undefined) {
+      if (starts_at === null || starts_at === '') {
+        updates.push(`starts_at = $${idx++}`);
+        params.push(null);
+      } else {
+        const startDate = new Date(starts_at);
+        if (Number.isNaN(startDate.getTime())) {
+          return res.status(400).json({ error: 'Invalid start date' });
+        }
+        updates.push(`starts_at = $${idx++}`);
+        params.push(startDate.toISOString());
+      }
+    }
+
+    if (is_active !== undefined) {
+      updates.push(`is_active = $${idx++}`);
+      params.push(Boolean(is_active));
+    }
+
+    if (updates.length === 0) {
+      return res.status(400).json({ error: 'No fields to update' });
+    }
+
+    params.push(id);
+    const { rows } = await pool.query(
+      `UPDATE promo_popups SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
+      params,
+    );
 
     if (rows.length === 0) return res.status(404).json({ error: 'Popup not found' });
+    await req.app.get('clearPromoPopupCache')?.();
+    await emitActivePromoPopups(req);
     res.json({ ok: true, config: rows[0] });
   } catch (err) {
     console.error('[ADMIN] PATCH /promo-popup err', err);
@@ -3160,6 +3336,8 @@ router.delete('/promo-popup/:id', async (req, res) => {
     const { id } = req.params;
     const { rowCount } = await pool.query(`DELETE FROM promo_popups WHERE id = $1`, [id]);
     if (rowCount === 0) return res.status(404).json({ error: 'Popup not found' });
+    await req.app.get('clearPromoPopupCache')?.();
+    await emitActivePromoPopups(req);
     res.json({ ok: true, message: 'Popup deleted successfully' });
   } catch (err) {
     console.error('[ADMIN] DELETE /promo-popup err', err);
@@ -4653,138 +4831,143 @@ router.post('/leaderboard/send-giveaway', async (req, res) => {
         results.push({ userId: w.userId, phone: w.phone, status: 'dry_run', message: smsMsg });
       } else {
         try {
-          // Check if snapshot already exists and is already approved
-          const { rows: snapRes } = await pool.query(
-            `SELECT id, prize_status FROM leaderboard_snapshots WHERE week_start = $1 AND rank = $2`,
-            [weekStartStr, w.rank]
-          );
+          const rankLabels = ['🥇 1st Place Champion', '🥈 2nd Place', '🥉 3rd Place'];
+          const awardTitle = rankLabels[w.rank - 1] || `#${w.rank} Weekly Award`;
+          const awardMsg = `🏆 Congratulations! You ranked #${w.rank} on this week's leaderboard with ${winsCount} wins and earned ${prizeAmount} ETB! The prize has been added to your balance.`;
 
-          if (snapRes.length > 0 && snapRes[0].prize_status === 'approved') {
-            results.push({ userId: w.userId, phone: w.phone, status: 'already_approved', message: smsMsg });
-            continue;
-          }
+          const txOutcome = await withTx(async (client) => {
+            // Ensure (week_start, rank) row exists and acquire row lock so parallel calls serialize
+            await client.query(
+              `INSERT INTO leaderboard_snapshots (week_start, week_end, user_id, username, wins, rank, prize_amount, prize_status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending')
+               ON CONFLICT (week_start, rank) DO NOTHING`,
+              [
+                weekStartStr,
+                weekEndStr,
+                isDisqualified ? null : w.userId,
+                isDisqualified ? 'Disqualified' : (w.username || 'Player'),
+                winsCount,
+                w.rank,
+                prizeAmount,
+              ]
+            );
 
-          if (isDisqualified) {
-            // Update or Create Snapshot as disqualified
-            if (snapRes.length > 0) {
-              await pool.query(
-                `UPDATE leaderboard_snapshots 
-                 SET user_id = null, username = 'Disqualified', wins = 0, prize_amount = 0, prize_status = 'disqualified' 
-                 WHERE id = $1`,
-                [snapRes[0].id]
-              );
-            } else {
-              await pool.query(`
-                INSERT INTO leaderboard_snapshots (week_start, week_end, user_id, username, wins, rank, prize_amount, prize_status)
-                VALUES ($1, $2, null, 'Disqualified', 0, $3, 0, 'disqualified')
-              `, [weekStartStr, weekEndStr, w.rank]);
+            const { rows: snapRes } = await client.query(
+              `SELECT id, prize_status FROM leaderboard_snapshots WHERE week_start = $1 AND rank = $2 FOR UPDATE`,
+              [weekStartStr, w.rank]
+            );
+            const snap = snapRes[0];
+
+            if (snap?.prize_status === 'approved') {
+              return { status: 'already_approved' };
             }
-            results.push({ userId: w.userId, status: 'disqualified', message: 'User marked as Disqualified (None)' });
-            continue;
-          }
 
-          if (prizeAmount > 0) {
-            // 1. Credit wallet (bonus_balance and available_balance)
-            await pool.query(
-              `UPDATE wallets SET bonus_balance = bonus_balance + $1, available_balance = available_balance + $1 WHERE user_id = $2`,
+            if (isDisqualified) {
+              await client.query(
+                `UPDATE leaderboard_snapshots
+                 SET user_id = null, username = 'Disqualified', wins = 0, prize_amount = 0, prize_status = 'disqualified'
+                 WHERE id = $1`,
+                [snap.id]
+              );
+              return { status: 'disqualified' };
+            }
+
+            if (prizeAmount <= 0) {
+              return { status: 'skipped_zero_prize' };
+            }
+
+            await client.query(
+              `UPDATE leaderboard_snapshots
+               SET user_id = $1, username = $2, prize_status = 'approved', prize_amount = $3, wins = $4
+               WHERE id = $5`,
+              [w.userId, w.username, prizeAmount, winsCount, snap.id]
+            );
+
+            await client.query(`SELECT fn_wallet_ensure($1::uuid)`, [w.userId]);
+            const { ledgerFirstCredit } = require('../models/ledgerFirstCredit');
+            const { inserted } = await ledgerFirstCredit(client, {
+              userId: w.userId,
+              txType: 'PRIZE',
+              amount: prizeAmount,
+              status: 'COMPLETED',
+              idempotencyKey: `LEADERBOARD_PRIZE_${snap.id}`,
+              provider: 'LEADERBOARD_PRIZE',
+              meta: { rank: w.rank, weekStart: weekStartStr, manual: true },
+            });
+
+            if (!inserted) {
+              return { status: 'already_approved' };
+            }
+
+            await client.query(
+              `UPDATE wallets
+               SET bonus_balance = COALESCE(bonus_balance, 0) + $1,
+                   available_balance = available_balance + $1,
+                   updated_at = now()
+               WHERE user_id = $2`,
               [prizeAmount, w.userId]
             );
 
-            // 2. Insert bonus log
-            await pool.query(
+            await client.query(
               `INSERT INTO bonus_logs (user_id, amount, reason) VALUES ($1, $2, $3)`,
               [w.userId, prizeAmount, `Weekly Leaderboard #${w.rank} Prize (Manual)`]
             );
 
-            // 3. Record accomplishment
-            try {
-              const weekStartMD = formatMonthDay(weekStartStr);
-              const accomplishmentStr = `Week of ${weekStartMD}: Ranked #${w.rank} - Awarded ${prizeAmount} ETB`;
-              await pool.query(`
-                UPDATE users
-                SET raw_user_meta_data = jsonb_set(
-                  COALESCE(raw_user_meta_data, '{}'::jsonb),
-                  '{accomplishments}',
-                  (COALESCE(raw_user_meta_data->'accomplishments', '[]'::jsonb) || jsonb_build_array($1::text))
-                )
-                WHERE id = $2
-              `, [accomplishmentStr, w.userId]);
-            } catch (err) {
-              console.error('[ADMIN GIVEAWAY] accomplishment update failed:', err);
-            }
+            const weekStartMD = formatMonthDay(weekStartStr);
+            const accomplishmentStr = `Week of ${weekStartMD}: Ranked #${w.rank} - Awarded ${prizeAmount} ETB`;
+            await client.query(
+              `UPDATE users
+               SET raw_user_meta_data = jsonb_set(
+                 COALESCE(raw_user_meta_data, '{}'::jsonb),
+                 '{accomplishments}',
+                 (COALESCE(raw_user_meta_data->'accomplishments', '[]'::jsonb) || jsonb_build_array($1::text))
+               )
+               WHERE id = $2`,
+              [accomplishmentStr, w.userId]
+            );
 
-            // 4. Send SMS
-            const success = await sendSMS(w.phone, smsMsg).catch(() => false);
-            results.push({ userId: w.userId, phone: w.phone, status: success ? 'sent' : 'failed', message: smsMsg });
+            await client.query(
+              `INSERT INTO notifications (user_id, type, title, message, meta)
+               VALUES ($1, 'leaderboard_award', $2, $3, $4::jsonb)`,
+              [
+                w.userId,
+                awardTitle,
+                awardMsg,
+                JSON.stringify({
+                  rank: w.rank,
+                  prize: prizeAmount,
+                  wins: winsCount,
+                  weekStart: weekStartStr,
+                  weekEnd: weekEndStr,
+                }),
+              ]
+            );
 
-            // 5. Send in-app leaderboard award notification
-            const rankLabels = ['🥇 1st Place Champion', '🥈 2nd Place', '🥉 3rd Place'];
+            return { status: 'paid', snapId: snap.id };
+          });
 
-            await pool.query(`
-              INSERT INTO notifications (user_id, type, title, message, meta)
-              VALUES ($1, 'leaderboard_award', $2, $3, $4::jsonb)
-            `, [
-              w.userId,
-              rankLabels[w.rank - 1] || `#${w.rank} Weekly Award`,
-              `🏆 Congratulations! You ranked #${w.rank} on this week's leaderboard with ${winsCount} wins and earned ${prizeAmount} ETB! The prize has been added to your balance.`,
-              JSON.stringify({
-                rank: w.rank,
-                prize: prizeAmount,
-                wins: winsCount,
-                weekStart: weekStartStr,
-                weekEnd: weekEndStr
-              })
-            ]).catch(err => console.error('[ADMIN GIVEAWAY] notification insert failed:', err));
-
-            // 6. Update or Create Snapshot
-            let snapId;
-            if (snapRes.length > 0) {
-              snapId = snapRes[0].id;
-              // Update snapshot status in DB to approved and save the custom prize amount
-              await pool.query(
-                `UPDATE leaderboard_snapshots SET user_id = $1, username = $2, prize_status = 'approved', prize_amount = $3, wins = $4 WHERE id = $5`,
-                [w.userId, w.username, prizeAmount, winsCount, snapId]
-              );
-            } else {
-              // Create a new approved snapshot
-              const insertRes = await pool.query(`
-                INSERT INTO leaderboard_snapshots (week_start, week_end, user_id, username, wins, rank, prize_amount, prize_status)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 'approved')
-                RETURNING id
-              `, [weekStartStr, weekEndStr, w.userId, w.username, winsCount, w.rank, prizeAmount]);
-              snapId = insertRes.rows[0].id;
-            }
-
-            // 7. Log transaction in wallet_transactions
-            try {
-              await pool.query(
-                `INSERT INTO wallet_transactions (user_id, tx_type, amount, status, provider, meta, idempotency_key)
-                 VALUES ($1, 'PRIZE', $2, 'COMPLETED', 'LEADERBOARD_PRIZE', $3, $4)
-                 ON CONFLICT (user_id, idempotency_key) DO NOTHING`,
-                [
-                  w.userId,
-                  prizeAmount,
-                  JSON.stringify({ rank: w.rank, weekStart: weekStartStr }),
-                  `LEADERBOARD_PRIZE_${snapId}`
-                ]
-              );
-            } catch (txErr) {
-              console.error('[ADMIN GIVEAWAY] wallet_transactions insert failed:', txErr);
-            }
-
-            // Emit socket event for balance update
-            try {
-              emitToUserEvent(w.userId, 'balance_update', {});
-              emitToUserEvent(w.userId, 'info', {
-                title: rankLabels[w.rank - 1] || `#${w.rank} Weekly Award`,
-                message: `🏆 Congratulations! You ranked #${w.rank} on this week's leaderboard with ${winsCount} wins and earned ${prizeAmount} ETB! The prize has been added to your balance.`
-              });
-            } catch (e) {
-              console.error('[ADMIN GIVEAWAY] socket emit failed:', e.message);
-            }
-
-          } else {
+          if (txOutcome.status === 'already_approved') {
+            results.push({ userId: w.userId, phone: w.phone, status: 'already_approved', message: smsMsg });
+            continue;
+          }
+          if (txOutcome.status === 'disqualified') {
+            results.push({ userId: w.userId, status: 'disqualified', message: 'User marked as Disqualified (None)' });
+            continue;
+          }
+          if (txOutcome.status === 'skipped_zero_prize') {
             results.push({ userId: w.userId, phone: w.phone, status: 'skipped_zero_prize', message: smsMsg });
+            continue;
+          }
+
+          // Side effects after DB commit
+          const success = await sendSMS(w.phone, smsMsg).catch(() => false);
+          results.push({ userId: w.userId, phone: w.phone, status: success ? 'sent' : 'failed', message: smsMsg });
+
+          try {
+            emitToUserEvent(w.userId, 'balance_update', {});
+            emitToUserEvent(w.userId, 'info', { title: awardTitle, message: awardMsg });
+          } catch (e) {
+            console.error('[ADMIN GIVEAWAY] socket emit failed:', e.message);
           }
         } catch (e) {
           results.push({ userId: w.userId, phone: w.phone, status: 'error', error: e.message });

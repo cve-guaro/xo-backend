@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const { pool, withTx } = require("../db/index.js");
 const { SQL } = require("./payments.sql.js");
+const { ledgerFirstCredit } = require("./ledgerFirstCredit.js");
 const { initChapaDeposit, initChapaPayout } = require("./Chapa.js");
 const { CHAPA } = require("../env.js");
 const { sendDepositSMS, sendWithdrawalSMS } = require("../utils/sms.js");
@@ -70,18 +71,12 @@ async function initDeposit({ userId, phoneNumber, amount, provider, clientRef, u
       console.error("[ERROR] initDeposit failure:", chapaMsg, err.response || '');
 
       const isAuthError = err.status === 401 || chapaMsg.includes('Invalid API Key') || chapaMsg.includes("can't accept payments");
-      if (isAuthError || process.env.NODE_ENV !== 'production') {
-        console.log('[CHAPA DEPOSIT FALLBACK] Providing return URL for deposit testing (Chapa key unverified or sandbox)');
-        const txRef = paymentData?.tx_id || ('TX_' + Date.now());
-        const frontendBase = process.env.APP_URL || process.env.FRONTEND_URL || (process.env.NODE_ENV === 'production'
-          ? 'https://xo-frontend-gamma.vercel.app'
-          : 'http://localhost:8081');
-        const mockReturnUrl = `${frontendBase}/payments/chapa-return?tx_ref=${txRef}&status=success`;
-        return { txId: txRef, checkout_url: mockReturnUrl };
-      }
-
-      const errorInfo = new Error(`Deposit service error: ${chapaMsg}`);
-      errorInfo.status = 400;
+      const errorInfo = new Error(
+        isAuthError
+          ? 'Payment gateway authentication failed (Chapa 401). Please check Chapa API key configuration.'
+          : `Deposit service error: ${chapaMsg || 'Failed to initialize deposit'}`
+      );
+      errorInfo.status = isAuthError ? 502 : (err.status || 400);
       throw errorInfo;
     }
   });
@@ -117,7 +112,12 @@ async function completeDeposit(txIdOrRef, provider, realReference = null) {
     // 2. Mark the transaction as COMPLETED & Store the REAL provider reference
     // We use realReference if provided, otherwise fallback to provider (e.g. 'CHAPA') which is old behaviour
     const referenceToStore = realReference || provider;
-    await client.query(SQL.markTxCompletedById, [txId, referenceToStore, null]);
+    const markRes = await client.query(SQL.markTxCompletedById, [txId, referenceToStore, null]);
+    if (markRes.rowCount === 0) {
+      console.log(`[WEBHOOK] Idempotency triggered on update: Transaction ${txId} already settled.`);
+      const walletRes = await client.query(SQL.getWalletByUserId, [userId]);
+      return { txId: txId, wallet: walletRes.rows[0], alreadyCompleted: true };
+    }
     console.log(`[WEBHOOK] Transaction ${txId} marked as COMPLETED with ref: ${referenceToStore}`);
 
     // 3. Apply the balance using the tx_id (UUID we sent Chapa, used as idempotency key in fn)
@@ -381,35 +381,63 @@ async function redeemPromoCode({ userId, code }) {
       const giveaway = giveawayRes.rows[0];
       if (!giveaway) throw new Error("INVALID_CODE");
 
-      // 2) Check if user already used it
-      const usageRes = await client.query(`SELECT 1 FROM giveaway_claims WHERE giveaway_id = $1 AND user_id = $2`, [giveaway.id, userId]);
-      if (usageRes.rowCount > 0) throw new Error("ALREADY_REDEEMED");
+      // 2) Check usage_limit inside the locked transaction
+      const meta = giveaway.metadata || {};
+      const usageLimit = giveaway.usage_limit ?? meta.usage_limit;
+      if (usageLimit !== null && usageLimit !== undefined && Number(usageLimit) > 0) {
+        const countRes = await client.query(
+          `SELECT COUNT(*)::int AS cnt FROM giveaway_claims WHERE giveaway_id = $1`,
+          [giveaway.id]
+        );
+        if ((countRes.rows[0]?.cnt || 0) >= Number(usageLimit)) {
+          throw new Error("USAGE_LIMIT_REACHED");
+        }
+      }
 
       // 3) Targeted checks from metadata
-      const meta = giveaway.metadata || {};
       if (meta.target === 'NEW_USER') {
         const { rows } = await client.query(`SELECT COUNT(*) AS total FROM games WHERE player_x = $1 OR player_o = $1`, [userId]);
         if (Number(rows[0].total) > 0) throw new Error("ONLY_FOR_NEW_USERS");
       }
 
-      // 4) Apply balance: BONUS type adds available +N and bonus +N atomically
-      //    (no separate wallet UPDATE needed — fn_wallet_apply_tx handles both)
-      const amount = Number(giveaway.amount);
-      const idem = `promo:${giveaway.id}:${userId}`;
+      const amount = Math.floor(Number(giveaway.amount));
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error("INVALID_CODE");
 
-      await client.query(SQL.applyTx, [
+      // 4) Check & insert claim row atomically (ON CONFLICT DO NOTHING)
+      const usageRes = await client.query(`SELECT 1 FROM giveaway_claims WHERE giveaway_id = $1 AND user_id = $2`, [giveaway.id, userId]);
+      if (usageRes.rowCount > 0) throw new Error("ALREADY_REDEEMED");
+
+      const claimInsert = await client.query(
+        `INSERT INTO giveaway_claims (giveaway_id, user_id, amount)
+         VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING
+         RETURNING id`,
+        [giveaway.id, userId, amount]
+      );
+      if (claimInsert.rowCount === 0) throw new Error("ALREADY_REDEEMED");
+
+      // 5) Ledger-first credit using PROMO_<giveawayId>_<userId>
+      await client.query(SQL.ensureWallet, [userId]);
+      const idem = `PROMO_${giveaway.id}_${userId}`;
+      const { inserted } = await ledgerFirstCredit(client, {
         userId,
-        "BONUS",
+        txType: "BONUS",
         amount,
-        "COMPLETED",
-        idem,
-        "GIVEAWAY",
-        giveaway.title || `Promocode: ${cleanCode}`,
-        { giveawayId: giveaway.id, code: cleanCode }
-      ]);
+        status: "COMPLETED",
+        idempotencyKey: idem,
+        provider: "GIVEAWAY",
+        meta: { giveawayId: giveaway.id, code: cleanCode, title: giveaway.title || `Promocode: ${cleanCode}` },
+      });
+      if (!inserted) throw new Error("ALREADY_REDEEMED");
 
-      // 5) Update claim log
-      await client.query(`INSERT INTO giveaway_claims (giveaway_id, user_id, amount) VALUES ($1, $2, $3)`, [giveaway.id, userId, amount]);
+      await client.query(
+        `UPDATE wallets
+         SET available_balance = available_balance + $1,
+             bonus_balance = COALESCE(bonus_balance, 0) + $1,
+             updated_at = now()
+         WHERE user_id = $2`,
+        [amount, userId]
+      );
 
       // 6) Add to bonus_logs for the frontend tracking list
       await client.query(`

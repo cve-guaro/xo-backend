@@ -844,13 +844,15 @@ function guardGuestTestLogin(req, res, next) {
   next();
 }
 
-// ─── 5 TEST GUEST ACCOUNTS FOR TESTING PHASE ──────────────────────────────────
+// ─── 7 TEST GUEST ACCOUNTS FOR TESTING PHASE ──────────────────────────────────
 const GUEST_ACCOUNTS = [
   { index: 1, number: '251900000001', username: 'guest_1', displayName: 'Guest 1 (Abebe)', role: 'user' },
   { index: 2, number: '251900000002', username: 'guest_2', displayName: 'Guest 2 (Sara)', role: 'user' },
   { index: 3, number: '251900000003', username: 'guest_3', displayName: 'Guest 3 (Dawit)', role: 'user' },
   { index: 4, number: '251900000004', username: 'guest_4', displayName: 'Guest 4 (Tigist)', role: 'user' },
   { index: 5, number: '251900000005', username: 'guest_5', displayName: 'Guest 5 (Admin)', role: 'admin' },
+  { index: 6, number: '251900000006', username: 'guest_6', displayName: 'Guest 6 (Maintenance)', role: 'maintenance' },
+  { index: 7, number: '251900000007', username: 'guest_7', displayName: 'Guest 7 (Super Admin)', role: 'superadmin' },
 ];
 
 router.get('/guest-accounts', guardGuestTestLogin, (req, res) => {
@@ -874,7 +876,7 @@ router.post('/guest-login', guardGuestTestLogin, async (req, res) => {
       : null;
 
     if (!guestCfg) {
-      return res.status(400).json({ error: 'Invalid guestIndex. Must be an integer between 1 and 5.' });
+      return res.status(400).json({ error: `Invalid guestIndex. Must be an integer between 1 and ${GUEST_ACCOUNTS.length}.` });
     }
 
     const user = await withTx(async (client) => {
