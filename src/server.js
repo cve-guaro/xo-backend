@@ -1193,8 +1193,9 @@ async function startServer() {
   if (primaryPort !== 2000) {
     try {
       const aux2000 = http.createServer(app);
+      io.attach(aux2000);
       aux2000.listen(2000, bindAddress, () => {
-        console.log(`[BOOT] Auxiliary listener active on port 2000 (${bindAddress})`);
+        console.log(`[BOOT] Auxiliary listener (with Socket.IO) active on port 2000 (${bindAddress})`);
       }).on('error', () => {});
     } catch (_) {}
   }
