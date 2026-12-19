@@ -930,21 +930,29 @@ router.get('/alltime', auth, async (req, res) => {
     const userId = req.user.id || req.user.userId || req.user.sub;
     const limit = Math.max(1, Math.min(100, parseInt(req.query.limit) || 50));
 
-    // Get top users based on total wins
-    const { rows } = await pool.query(`
-      SELECT 
-        u.id::text as id,
-        u.username,
-        u.avatar,
-        COUNT(CASE WHEN g.winner = u.id THEN 1 END) AS wins,
-        COUNT(g.id) AS total
-      FROM users u
-      JOIN games g ON g.player_x = u.id OR g.player_o = u.id
-      WHERE g.status IN ('completed', 'finished')
-      GROUP BY u.id, u.username, u.avatar
-      ORDER BY wins DESC, total ASC, MAX(g.created_at) ASC
-      LIMIT $1
-    `, [limit]);
+    // Get top users based on total wins and total ranked player count in parallel
+    const [{ rows }, { rows: totalRows }] = await Promise.all([
+      pool.query(`
+        SELECT 
+          u.id::text as id,
+          u.username,
+          u.avatar,
+          COUNT(CASE WHEN g.winner = u.id THEN 1 END) AS wins,
+          COUNT(g.id) AS total
+        FROM users u
+        JOIN games g ON g.player_x = u.id OR g.player_o = u.id
+        WHERE g.status IN ('completed', 'finished')
+        GROUP BY u.id, u.username, u.avatar
+        ORDER BY wins DESC, total ASC, MAX(g.created_at) ASC
+        LIMIT $1
+      `, [limit]),
+      pool.query(`
+        SELECT COUNT(DISTINCT u.id) AS total
+        FROM users u
+        JOIN games g ON g.player_x = u.id OR g.player_o = u.id
+        WHERE g.status IN ('completed', 'finished')
+      `),
+    ]);
 
     const leaderboard = rows.map((r, idx) => ({
       id: r.id,
@@ -1001,7 +1009,8 @@ router.get('/alltime', auth, async (req, res) => {
       };
     }
 
-    res.json({ ok: true, leaderboard, top3, myRank });
+    const totalPlayers = Number(totalRows[0]?.total || leaderboard.length);
+    res.json({ ok: true, leaderboard, top3, myRank, total: totalPlayers });
   } catch (err) {
     console.error('[LEADERBOARD] alltime error:', err);
     res.status(500).json({ error: 'Failed to fetch alltime leaderboard' });
