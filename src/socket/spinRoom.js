@@ -1655,12 +1655,16 @@ function setupSpinSocket(io) {
           // Check DB to see if round resolved or ended while user was on another tab
           try {
             const dbRes = await pool.query(
-              `SELECT id, status, winning_slice, winner_user_id, pot_amount, prize_amount, players, mode
-               FROM spin_rounds WHERE id = $1::uuid`,
+              `SELECT sr.id, sr.config_id, sr.status, sr.winning_slice, sr.winner_user_id,
+                      sr.pot_amount, sr.prize_amount, sr.players, src.name AS config_name
+               FROM spin_rounds sr
+               LEFT JOIN spin_room_configs src ON sr.config_id = src.id
+               WHERE sr.id = $1::uuid`,
               [roundId]
             );
             if (dbRes.rows.length > 0) {
               const row = dbRes.rows[0];
+              const isRailRow = row.config_id === 2 || String(row.config_name || "").toUpperCase().includes("RAIL");
               const players = Array.isArray(row.players) ? row.players : (typeof row.players === "string" ? JSON.parse(row.players) : []);
               const winnerUser = players.find(p => String(p.userId) === String(row.winner_user_id));
               return ack?.({
@@ -1674,7 +1678,7 @@ function setupSpinSocket(io) {
                   prizeAmount: Number(row.prize_amount || row.pot_amount || 0),
                   pot: Number(row.pot_amount || 0),
                   players,
-                  mode: row.mode,
+                  mode: isRailRow ? "RAIL" : "5_PLAYER",
                   countdown: 0,
                 }
               });
