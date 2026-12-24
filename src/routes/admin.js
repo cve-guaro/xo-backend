@@ -3833,7 +3833,13 @@ router.get('/leaderboard/snapshots', async (req, res) => {
       ORDER BY week_start DESC, rank ASC
       LIMIT 100
     `);
-    res.json({ ok: true, snapshots: rows });
+    const snapshots = rows.map(r => ({
+      ...r,
+      rank: Number(r.rank || 0),
+      wins: Number(r.wins || 0),
+      prize_amount: Number(r.prize_amount || 0),
+    }));
+    res.json({ ok: true, snapshots });
   } catch (err) {
     console.error('[ADMIN] /leaderboard/snapshots error:', err);
     res.status(500).json({ error: 'Failed to fetch snapshots' });
