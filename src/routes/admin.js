@@ -5022,23 +5022,88 @@ router.get('/games/:id/moves', async (req, res) => {
 });
 
 // ──────────────────────────────────────────────
-// GET /admin/dau-list — Active users today
+// GET /admin/dau-list — Online now + active users today
 // ──────────────────────────────────────────────
 router.get('/dau-list', async (req, res) => {
   try {
-    const { rows } = await pool.query(`
-      SELECT DISTINCT ON (u.id)
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const redisOnline = await redis.smembers('online_users').catch(() => []);
+    const socketOnline = userSockets ? Array.from(userSockets.keys()) : [];
+    const onlineSet = new Set(
+      [...(Array.isArray(redisOnline) ? redisOnline : []), ...socketOnline]
+        .map((id) => String(id || '').trim())
+        .filter((id) => uuidRe.test(id))
+    );
+    const onlineIds = Array.from(onlineSet);
+
+    const { rows } = await pool.query(
+      `
+      WITH activity_today AS (
+        SELECT ue.user_id AS uid, MAX(ue.created_at) AS last_seen
+        FROM user_entries ue
+        WHERE ue.created_at >= CURRENT_DATE AND ue.user_id IS NOT NULL
+        GROUP BY ue.user_id
+        UNION ALL
+        SELECT g.player_x AS uid, MAX(g.created_at) AS last_seen
+        FROM games g
+        WHERE g.created_at >= CURRENT_DATE AND g.player_x IS NOT NULL
+        GROUP BY g.player_x
+        UNION ALL
+        SELECT g.player_o AS uid, MAX(g.created_at) AS last_seen
+        FROM games g
+        WHERE g.created_at >= CURRENT_DATE AND g.player_o IS NOT NULL
+        GROUP BY g.player_o
+        UNION ALL
+        SELECT r.player_1 AS uid, MAX(r.created_at) AS last_seen
+        FROM rps_games r
+        WHERE r.created_at >= CURRENT_DATE AND r.player_1 IS NOT NULL
+        GROUP BY r.player_1
+        UNION ALL
+        SELECT r.player_2 AS uid, MAX(r.created_at) AS last_seen
+        FROM rps_games r
+        WHERE r.created_at >= CURRENT_DATE AND r.player_2 IS NOT NULL
+        GROUP BY r.player_2
+        UNION ALL
+        SELECT sb.user_id AS uid, MAX(sb.created_at) AS last_seen
+        FROM spin_bets sb
+        WHERE sb.created_at >= CURRENT_DATE
+          AND COALESCE(sb.is_bot, false) = false
+          AND sb.user_id IS NOT NULL
+        GROUP BY sb.user_id
+      ),
+      aggregated AS (
+        SELECT uid, MAX(last_seen) AS last_seen
+        FROM activity_today
+        GROUP BY uid
+      )
+      SELECT
         u.id, u.username, u.number, u.avatar,
-        MAX(ue.created_at) AS last_seen
-      FROM user_entries ue
-      JOIN users u ON u.id = ue.user_id
-      WHERE ue.created_at >= CURRENT_DATE
-        AND COALESCE(u.is_bot, false) = false
+        (u.id = ANY($1::uuid[])) AS is_online,
+        CASE
+          WHEN u.id = ANY($1::uuid[]) THEN GREATEST(COALESCE(a.last_seen, NOW()), NOW())
+          ELSE a.last_seen
+        END AS last_seen
+      FROM users u
+      LEFT JOIN aggregated a ON a.uid = u.id
+      WHERE COALESCE(u.is_bot, false) = false
         AND u.username NOT LIKE 'BOT_%'
-      GROUP BY u.id, u.username, u.number, u.avatar
-      ORDER BY u.id, last_seen DESC
-    `);
-    res.json({ ok: true, dauList: rows, total: rows.length });
+        AND (a.uid IS NOT NULL OR u.id = ANY($1::uuid[]))
+      ORDER BY (u.id = ANY($1::uuid[])) DESC, last_seen DESC NULLS LAST
+      LIMIT 200
+      `,
+      [onlineIds]
+    );
+
+    const onlineCount = rows.filter((r) => r.is_online).length;
+    const offlineTodayCount = rows.length - onlineCount;
+    res.json({
+      ok: true,
+      dauList: rows,
+      total: rows.length,
+      onlineCount,
+      offlineTodayCount,
+      onlineUserIds: onlineIds,
+    });
   } catch (err) {
     console.error('[ADMIN] GET /dau-list err', err);
     res.status(500).json({ error: 'Failed to fetch DAU list' });
