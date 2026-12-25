@@ -80,7 +80,9 @@ async function initChapaDeposit(tx_ref, amount, mobile, bank, callback_url, secr
     customization: { title: 'Wallet Top-up', description: `Deposit via ${bank}` },
   };
 
-  console.log('[CHAPA DEBUG] Payload email:', safeEmail, '| user.email was:', user.email, '| cleanMobile:', cleanMobile);
+  const maskedEmail = safeEmail.replace(/^(..).*(@.*)$/, '$1***$2');
+  const maskedMobile = cleanMobile.length > 4 ? `***${cleanMobile.slice(-4)}` : '***';
+  console.log('[CHAPA DEBUG] Payload email:', maskedEmail, '| hasUserEmail:', Boolean(user.email), '| mobile:', maskedMobile);
   return chapaFetch('/transaction/initialize', 'POST', payload, secretKey);
 }
 
@@ -103,7 +105,8 @@ async function initChapaPayout(tx_ref, amount, account_number, bank, account_nam
     cleanAccount = cleanAccount.replace(/[^0-9]/g, '');
   }
 
-  console.log('[CHAPA PAYOUT] tx_ref:', tx_ref, '| amount:', amount, '| bank:', bank, '→ code:', bank_code, '| dest:', cleanAccount);
+  const maskedDest = cleanAccount.length > 4 ? `***${cleanAccount.slice(-4)}` : '***';
+  console.log('[CHAPA PAYOUT] tx_ref:', tx_ref, '| amount:', amount, '| bank:', bank, '→ code:', bank_code, '| dest:', maskedDest);
   const body = {
     "amount": amount,
     "reference": tx_ref,

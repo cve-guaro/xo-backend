@@ -1363,7 +1363,8 @@ router.get('/metrics/recent', async (req, res) => {
       SELECT pt.id, pt.tx_type as type, pt.status, pt.amount, pt.provider as bank, pt.provider_ref as tx_ref, pt.created_at, u.username, u.number
       FROM wallet_transactions pt
       LEFT JOIN users u ON pt.user_id = u.id
-      WHERE pt.provider IS NULL OR pt.provider != 'PRIZE'
+      WHERE pt.tx_type IN ('DEPOSIT', 'WITHDRAW_REQUEST', 'WITHDRAW_SETTLED')
+        AND (pt.provider IS NULL OR pt.provider != 'PRIZE')
       ORDER BY pt.created_at DESC LIMIT 10
     `);
     const formattedUsers = usersRes.rows.map(u => ({
@@ -2235,8 +2236,10 @@ router.get('/transactions', async (req, res) => {
     let idx = 1;
 
     if (type) {
-      let mappedType = type.toUpperCase();
-      if (mappedType === 'WITHDRAWAL') {
+      let mappedType = String(type).trim().toUpperCase();
+      if (mappedType === 'ALL') {
+        // No tx_type filter when requesting all wallet transaction types
+      } else if (mappedType === 'WITHDRAWAL') {
         conditions.push(`pt.tx_type IN ($${idx++}, $${idx++})`);
         params.push('WITHDRAW_REQUEST', 'WITHDRAW_SETTLED');
       } else {
@@ -2275,7 +2278,7 @@ router.get('/transactions', async (req, res) => {
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const query = `
-      SELECT pt.id, pt.tx_type as type, pt.amount, pt.status, pt.provider as bank, pt.provider_ref as tx_ref, pt.meta as provider_payload, pt.created_at, u.number, u.username, u.display_name
+      SELECT pt.id, pt.tx_type as type, pt.amount, pt.status, pt.provider as bank, pt.provider_ref as tx_ref, pt.meta as provider_payload, pt.created_at, u.id as user_id, u.number, u.username, u.display_name, u.avatar
       FROM wallet_transactions pt
       LEFT JOIN users u ON u.id = pt.user_id
       ${where}
