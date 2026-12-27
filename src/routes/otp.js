@@ -883,32 +883,41 @@ router.post('/guest-login', guardGuestTestLogin, async (req, res) => {
       return res.status(400).json({ error: `Invalid guestIndex. Must be an integer between 1 and ${GUEST_ACCOUNTS.length}.` });
     }
 
-    const user = await withTx(async (client) => {
-      // 1) Upsert guest user
+    const { user, wallet } = await withTx(async (client) => {
+      // 1) Create guest user once — preserve any edits (display_name, username, avatar, age, gender, role) on later logins
       const role = guestCfg.role || 'user';
-      const { rows } = await client.query(
+      await client.query(
         `INSERT INTO users (number, username, display_name, role, new_user)
          VALUES ($1, $2, $3, $4, false)
-         ON CONFLICT (number)
-         DO UPDATE SET display_name = EXCLUDED.display_name, role = EXCLUDED.role, new_user = false
-         RETURNING id, number, username, display_name, avatar, role, sound_muted`,
+         ON CONFLICT (number) DO NOTHING`,
         [guestCfg.number, guestCfg.username, guestCfg.displayName, role]
+      );
+      const { rows } = await client.query(
+        `SELECT id, number, username, display_name, avatar, role, sound_muted
+         FROM users
+         WHERE number = $1
+         LIMIT 1`,
+        [guestCfg.number]
       );
       const u = rows[0];
 
-      // 2) Ensure wallet exists with at least 1,000 ETB available & withdrawable
+      // 2) Seed 1,000 ETB ONLY when the guest wallet is first created — preserve real balance changes afterward
       await client.query(
         `INSERT INTO wallets (user_id, available_balance, withdrawable_balance, bonus_balance)
          VALUES ($1, 1000, 1000, 0)
-         ON CONFLICT (user_id)
-         DO UPDATE SET 
-           available_balance = GREATEST(wallets.available_balance, 1000),
-           withdrawable_balance = GREATEST(wallets.withdrawable_balance, 1000),
-           updated_at = NOW()`,
+         ON CONFLICT (user_id) DO NOTHING`,
         [u.id]
       );
+      const { rows: walletRows } = await client.query(
+        `SELECT available_balance, withdrawable_balance, bonus_balance
+         FROM wallets
+         WHERE user_id = $1
+         LIMIT 1`,
+        [u.id]
+      );
+      const w = walletRows[0] || { available_balance: 0, withdrawable_balance: 0, bonus_balance: 0 };
 
-      return u;
+      return { user: u, wallet: w };
     });
 
     invalidateUserRoleCache(user.id);
@@ -934,7 +943,10 @@ router.post('/guest-login', guardGuestTestLogin, async (req, res) => {
     const refreshToken = crypto.randomBytes(40).toString('hex');
     redis.set(`refresh_token:${refreshToken}`, user.id, 'EX', 7 * 24 * 60 * 60).catch(() => {});
 
-    console.log(`[GUEST_LOGIN] Logged in guest ${guestCfg.displayName} (${guestCfg.number}) as ${user.role || 'user'} with 1000 ETB`);
+    const availBal = Number(wallet.available_balance ?? 0);
+    const withdrawBal = Number(wallet.withdrawable_balance ?? 0);
+    const bonusBal = Number(wallet.bonus_balance ?? 0);
+    console.log(`[GUEST_LOGIN] Logged in guest ${guestCfg.username} (${guestCfg.number}) as ${user.role || 'user'} (bal=${availBal} ETB)`);
 
     return res.json({
       ok: true,
@@ -947,9 +959,9 @@ router.post('/guest-login', guardGuestTestLogin, async (req, res) => {
         display_name: user.display_name,
         avatar: user.avatar,
         role: user.role || 'user',
-        available_balance: 1000,
-        withdrawable_balance: 1000,
-        bonus_balance: 0,
+        available_balance: availBal,
+        withdrawable_balance: withdrawBal,
+        bonus_balance: bonusBal,
       }
     });
   } catch (err) {
