@@ -1478,7 +1478,7 @@ function setupGameSocket(io) {
       const safeBetMin = Number(betMin !== undefined ? betMin : betAmount);
       const safeBetMax = Number(betMax !== undefined ? betMax : betAmount);
 
-      console.log("find_match called with token:", token ? token.substring(0, 20) + "..." : "NO_TOKEN", "betMin:", safeBetMin, "betMax:", safeBetMax, "platform:", platform);
+      console.log("find_match called with hasToken:", Boolean(token), "betMin:", safeBetMin, "betMax:", safeBetMax, "platform:", platform);
       logAlways(`ENTER find_match rid=${rid} sid=${socket.id} min=${safeBetMin} max=${safeBetMax} platform=${platform}`);
       try {
         const decoded = verifyToken(token);

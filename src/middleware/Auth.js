@@ -90,7 +90,12 @@ async function auth(req, res, next) {
     const token = hdr.startsWith('Bearer ') ? hdr.slice(7) : hdr;
     if (token && pubKey) {
       // ✅ Military-Grade: Check if token was explicitly revoked
-      const isBlacklisted = await redis.get(`jwt_bl:${token}`);
+      let isBlacklisted = null;
+      try {
+        isBlacklisted = await redis.get(`jwt_bl:${token}`);
+      } catch (redisErr) {
+        console.warn('[AUTH] Redis blacklist check failed (non-fatal):', redisErr.message);
+      }
       if (isBlacklisted) {
         return res.status(401).json({ error: 'Token revoked' });
       }

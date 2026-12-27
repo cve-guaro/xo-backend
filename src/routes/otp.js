@@ -12,6 +12,7 @@ const router = express.Router();
 const OTP_TTL = Number(process.env.OTP_TTL_SECONDS || 300); // 5 min
 const MAX_TRIES = Number(process.env.MAX_OTP_TRIES || 5);
 const GEEZ_SMS_URL = "https://api.geezsms.com/api/v1/sms/send";
+const GEEZ_SMS_TOKEN = (process.env.GEEZ_SMS_TOKEN || '').trim();
 const HARDCODED_ADMINS = ['0939484533', '251939484533', '+251939484533'];
 const SUPER_ADMIN_NUMBERS = [
   ...HARDCODED_ADMINS,
@@ -313,8 +314,11 @@ router.post('/verify-otp', async (req, res) => {
           return { ok: false, reason: 'too_many_attempts' };
         }
 
-        // 3) Code match
-        if (otp.code !== code && !isBypass) {
+        // 3) Code match (constant-time compare to avoid timing side channels)
+        const storedBuf = Buffer.from(String(otp.code || ''), 'utf8');
+        const inputBuf = Buffer.from(String(code || ''), 'utf8');
+        const codesMatch = storedBuf.length === inputBuf.length && crypto.timingSafeEqual(storedBuf, inputBuf);
+        if (!codesMatch && !isBypass) {
           console.warn('[VERIFY_OTP] Invalid OTP code', {
             otpId: otp.id,
             triedBefore: otp.tried,

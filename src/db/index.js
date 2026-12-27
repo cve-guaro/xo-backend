@@ -77,6 +77,10 @@ function getCircuitCooldown() {
 }
 
 function isRedisAvailable() {
+  if (redis.status && redis.status !== 'ready') {
+    // Still connecting/reconnecting during startup — skip quietly without tripping 60s breaker
+    return false;
+  }
   if (!_redisCircuitOpen) return true;
   const cooldown = getCircuitCooldown();
   if (Date.now() - _redisCircuitOpenedAt > cooldown) {
@@ -88,6 +92,13 @@ function isRedisAvailable() {
 }
 
 function tripCircuitBreaker(err) {
+  const msg = String(err?.message || '');
+  if (
+    msg.includes("Stream isn't writeable") &&
+    (redis.status === 'connecting' || redis.status === 'reconnecting' || redis.status === 'wait')
+  ) {
+    return;
+  }
   if (!_redisCircuitOpen) {
     _redisCircuitOpen = true;
     _redisCircuitOpenedAt = Date.now();
@@ -104,6 +115,14 @@ function resetCircuitBackoff() {
     console.log('[REDIS] ✅ Redis success — backoff level reset to 0.');
   }
 }
+
+redis.on('ready', () => {
+  if (_redisCircuitOpen || _redisBackoffLevel > 0) {
+    _redisCircuitOpen = false;
+    _redisBackoffLevel = 0;
+    console.log('[REDIS] ✅ Redis ready — circuit breaker cleared.');
+  }
+});
 
 redis.on('error', (err) => {
   // Only log once via circuit breaker, not on every single error

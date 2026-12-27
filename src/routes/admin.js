@@ -63,21 +63,37 @@ router.post('/auth/send-2fa', async (req, res) => {
 
     // Send SMS via GeezSMS
     const GEEZ_SMS_URL = "https://api.geezsms.com/api/v1/sms/send";
-    const GEEZ_SMS_TOKEN = process.env.GEEZ_SMS_TOKEN || '';
+    const GEEZ_SMS_TOKEN = (process.env.GEEZ_SMS_TOKEN || '').trim();
     
     if (GEEZ_SMS_TOKEN) {
-      await axios.post(GEEZ_SMS_URL, {
-        token: GEEZ_SMS_TOKEN,
-        phone: phoneNumber,
-        msg: `Your XO ET Admin verification code is: ${code}. Valid for 5 minutes. DO NOT SHARE.`
-      }, { timeout: 10000 }).catch(e => console.error('[SMS ERROR]', e.message));
-    } else {
-      console.log(`[DEV MODE] Admin OTP for ${phoneNumber} is: ${code}`);
+      let smsRes;
       try {
-        const fs = require('fs');
-        const path = require('path');
+        smsRes = await axios.post(GEEZ_SMS_URL, {
+          token: GEEZ_SMS_TOKEN,
+          phone: phoneNumber,
+          msg: `Your XO ET Admin verification code is: ${code}. Valid for 5 minutes. DO NOT SHARE.`
+        }, { timeout: 10000 });
+      } catch (e) {
+        console.error('[SMS ERROR]', e.message);
+        return res.status(502).json({ error: 'Failed to deliver verification SMS. Please try again.' });
+      }
+      const smsBody = smsRes?.data || {};
+      const smsFailed =
+        smsBody.error === true ||
+        smsBody.error === 'true' ||
+        (typeof smsBody.status === 'string' && smsBody.status.toLowerCase() === 'error');
+      if (smsFailed) {
+        console.error('[SMS ERROR] Provider rejected admin 2FA:', smsBody.msg || smsBody.message || smsBody.status);
+        return res.status(502).json({ error: 'SMS provider rejected verification code delivery.' });
+      }
+    } else if (process.env.NODE_ENV !== 'production') {
+      console.log(`[DEV MODE] Admin OTP generated (SMS token not configured)`);
+      try {
         fs.writeFileSync(path.join(__dirname, '../../.admin_2fa.txt'), code);
       } catch (err) {}
+    } else {
+      console.error('[ADMIN] GEEZ_SMS_TOKEN missing in production — cannot send 2FA SMS');
+      return res.status(503).json({ error: 'Admin SMS service is not configured.' });
     }
 
     // Don't leak the code in production response
@@ -3598,30 +3614,41 @@ router.get('/bulk-sms/history', async (req, res) => {
   }
 });
 
-// Set up multer for local uploads (prep for Supabase)
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    const uploadDir = path.join(__dirname, '../../public/uploads');
-    if (!fs.existsSync(uploadDir)) {
-      fs.mkdirSync(uploadDir, { recursive: true });
+// Promo image uploads: Supabase Storage when configured, local disk fallback otherwise
+const { getSupabase: getPromoSupabase, uploadFile: uploadPromoFile } = require('../utils/supabaseStorage');
+const PROMO_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'uploads';
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!file.mimetype || !file.mimetype.startsWith('image/')) {
+      return cb(new Error('Only image files are allowed'), false);
     }
-    cb(null, uploadDir);
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
+    cb(null, true);
   }
 });
-const upload = multer({ storage: storage });
 
-router.post('/upload-promo', upload.single('image'), (req, res) => {
+router.post('/upload-promo', upload.single('image'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file uploaded' });
     }
-    // Return the local URL which the frontend can use
-    // When migrating to Supabase Storage, we would upload the buffer here instead
-    const fileUrl = `/uploads/${req.file.filename}`;
+    const allowed = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+    const rawExt = path.extname(req.file.originalname || '').toLowerCase();
+    const ext = allowed.has(rawExt) ? rawExt : '.jpg';
+    const filename = `promo-${Date.now()}-${Math.round(Math.random() * 1E9)}${ext}`;
+
+    if (getPromoSupabase()) {
+      const uploaded = await uploadPromoFile(PROMO_BUCKET, `promos/${filename}`, req.file.buffer, req.file.mimetype || 'image/jpeg');
+      return res.json({ ok: true, url: uploaded.url });
+    }
+
+    const uploadDir = path.join(__dirname, '../../public/uploads');
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    fs.writeFileSync(path.join(uploadDir, filename), req.file.buffer);
+    const fileUrl = `/uploads/${filename}`;
     res.json({ ok: true, url: fileUrl });
   } catch (err) {
     console.error('[ADMIN] POST /upload-promo err', err);

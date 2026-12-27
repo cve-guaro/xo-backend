@@ -125,7 +125,7 @@ async function verifyTx(tx_ref, secretKey) {
     return await chapaFetch(`/transaction/verify/${encodeURIComponent(tx_ref)}`, 'GET', null, secretKey);
   } catch (err) {
     if (err.status === 401) {
-      if (process.env.NODE_ENV !== 'production' || process.env.ALLOW_MOCK_PAYMENTS === 'true') {
+      if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_MOCK_PAYMENTS === 'true') {
         return { status: 'success', data: { status: 'success', tx_ref } };
       }
       return { status: 'failed', data: { status: 'failed', message: 'Chapa account unverified' } };

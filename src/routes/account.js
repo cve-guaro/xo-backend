@@ -7,36 +7,58 @@ const { ledgerFirstCredit } = require('../models/ledgerFirstCredit');
 const { auth, requireNotBanned } = require('../middleware/Auth.js');
 const { validate, schemas } = require('../middleware/Validation.js');
 const { SETTING_KEYS } = require('../constants/settingKeys');
+const { getSupabase, uploadFile, deleteFile } = require('../utils/supabaseStorage');
 
 const router = express.Router();
 
-// Avatar upload directory (module-scoped so DELETE avatar routes can access it)
+// Avatar upload directory (fallback when Supabase Storage is not configured)
 const uploadDir = path.join(__dirname, '../../public/uploads');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// Avatar upload multer setup
-const avatarStorage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, uploadDir);
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    const ext = path.extname(file.originalname) || '.jpg';
-    cb(null, 'avatar-' + uniqueSuffix + ext);
-  }
-});
+const ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+const UPLOAD_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'uploads';
+
+function safeImageExt(originalname, mimetype) {
+  const rawExt = path.extname(originalname || '').toLowerCase();
+  if (ALLOWED_IMAGE_EXTS.has(rawExt)) return rawExt;
+  if (mimetype === 'image/png') return '.png';
+  if (mimetype === 'image/webp') return '.webp';
+  if (mimetype === 'image/gif') return '.gif';
+  return '.jpg';
+}
+
+// Use memory storage so files can be uploaded directly to permanent Supabase Storage
 const avatarUpload = multer({
-  storage: avatarStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 2 * 1024 * 1024 }, // 2MB limit (client-side compressed images are ~20KB)
   fileFilter: (req, file, cb) => {
-    if (!file.mimetype.startsWith('image/')) {
+    if (!file.mimetype || !file.mimetype.startsWith('image/')) {
       return cb(new Error('Only image files are allowed'), false);
     }
     cb(null, true);
   }
 });
+
+async function removeOldAvatarFile(oldAvatar) {
+  if (!oldAvatar) return;
+  if (oldAvatar.startsWith('/uploads/')) {
+    const filePath = path.join(uploadDir, path.basename(oldAvatar));
+    if (fs.existsSync(filePath)) {
+      fs.unlink(filePath, () => {});
+    }
+    return;
+  }
+  const marker = `/storage/v1/object/public/${UPLOAD_BUCKET}/`;
+  const idx = oldAvatar.indexOf(marker);
+  if (idx !== -1 && getSupabase()) {
+    const objectPath = oldAvatar.slice(idx + marker.length).split('?')[0];
+    if (objectPath) {
+      await deleteFile(UPLOAD_BUCKET, objectPath).catch(() => {});
+    }
+  }
+}
 
 // POST /account/avatar — Upload compressed profile image
 router.post('/avatar', auth, requireNotBanned, avatarUpload.single('avatar'), async (req, res) => {
@@ -45,13 +67,29 @@ router.post('/avatar', auth, requireNotBanned, avatarUpload.single('avatar'), as
     if (!userId) return res.status(401).json({ message: 'Unauthorized' });
     if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
 
-    const avatarUrl = `/uploads/${req.file.filename}`;
+    const cur = await pool.query(`SELECT avatar FROM users WHERE id = $1`, [userId]);
+    const oldAvatar = cur.rows[0]?.avatar;
+
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    const ext = safeImageExt(req.file.originalname, req.file.mimetype);
+    const filename = `avatar-${uniqueSuffix}${ext}`;
+
+    let avatarUrl = null;
+    if (getSupabase()) {
+      const uploaded = await uploadFile(UPLOAD_BUCKET, `avatars/${filename}`, req.file.buffer, req.file.mimetype || 'image/jpeg');
+      avatarUrl = uploaded.url;
+    } else {
+      fs.writeFileSync(path.join(uploadDir, filename), req.file.buffer);
+      avatarUrl = `/uploads/${filename}`;
+    }
+
     const result = await pool.query(
       `UPDATE users SET avatar = $1, updated_at = NOW() WHERE id = $2 RETURNING id, username, display_name, avatar`,
       [avatarUrl, userId]
     );
 
     if (result.rowCount === 0) return res.status(404).json({ message: 'User not found' });
+    await removeOldAvatarFile(oldAvatar);
     res.json({ ok: true, avatar: avatarUrl, user: result.rows[0] });
   } catch (err) {
     console.error('[ACCOUNT] Avatar upload error:', err);
@@ -75,12 +113,7 @@ router.delete('/avatar', auth, requireNotBanned, async (req, res) => {
 
     if (result.rowCount === 0) return res.status(404).json({ message: 'User not found' });
 
-    if (oldAvatar && oldAvatar.startsWith('/uploads/')) {
-      const filePath = path.join(uploadDir, path.basename(oldAvatar));
-      if (fs.existsSync(filePath)) {
-        fs.unlink(filePath, () => {});
-      }
-    }
+    await removeOldAvatarFile(oldAvatar);
 
     res.json({ ok: true, avatar: null, user: result.rows[0] });
   } catch (err) {
@@ -104,12 +137,7 @@ router.post('/avatar/remove', auth, requireNotBanned, async (req, res) => {
 
     if (result.rowCount === 0) return res.status(404).json({ message: 'User not found' });
 
-    if (oldAvatar && oldAvatar.startsWith('/uploads/')) {
-      const filePath = path.join(uploadDir, path.basename(oldAvatar));
-      if (fs.existsSync(filePath)) {
-        fs.unlink(filePath, () => {});
-      }
-    }
+    await removeOldAvatarFile(oldAvatar);
 
     res.json({ ok: true, avatar: null, user: result.rows[0] });
   } catch (err) {

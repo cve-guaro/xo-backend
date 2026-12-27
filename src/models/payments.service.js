@@ -49,7 +49,7 @@ async function initDeposit({ userId, phoneNumber, amount, provider, clientRef, u
       ]);
 
       paymentData = rows[0];
-      const callbackUrl = CHAPA.callbackUrl || 'https://xo-et-backend-production.up.railway.app/payments/webhook';
+      const callbackUrl = CHAPA.callbackUrl || 'https://xo-backend-production-03f5aa90.up.railway.app/payments/webhook';
 
       const deposit = await initChapaDeposit(
         paymentData.tx_id,

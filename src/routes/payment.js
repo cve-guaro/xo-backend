@@ -64,6 +64,18 @@ router.get('/methods', auth, async (req, res) => {
     return res.status(500).json({ detail: "failed to return payment methods" });
   }
 });
+function isVerifiedChapaDeposit(chapaVer, pendingTx, refCandidate) {
+  const vData = chapaVer?.data || {};
+  const topOk = String(chapaVer?.status || '').toLowerCase() === 'success';
+  const dataOk = String(vData?.status || '').toLowerCase() === 'success';
+  const verifiedAmt = Number(vData?.amount);
+  const expectedAmt = Number(pendingTx?.amount);
+  const amountMatches = Number.isFinite(verifiedAmt) && verifiedAmt > 0 && Math.abs(verifiedAmt - expectedAmt) < 0.01;
+  const currencyMatches = String(vData?.currency || '').trim().toUpperCase() === 'ETB';
+  const refMatches = !vData?.tx_ref || String(vData.tx_ref) === String(pendingTx?.id) || String(vData.tx_ref) === String(refCandidate);
+  return { ok: topOk && dataOk && amountMatches && currencyMatches && refMatches, vData, checks: { topOk, dataOk, amountMatches, currencyMatches, refMatches } };
+}
+
 // Chapa Return Page — Verify with Chapa API before crediting; never trust URL params
 router.get('/chapa-return', async (req, res) => {
   const rawTxRef = req.query?.tx_ref;
@@ -86,27 +98,15 @@ router.get('/chapa-return', async (req, res) => {
       if (pendingTx && pendingTx.status === 'PENDING') {
         const ChapaModel = require('../models/Chapa');
         const chapaVer = await ChapaModel.verifyTx(cleanTxRef);
-        const vData = chapaVer?.data || {};
+        const verified = isVerifiedChapaDeposit(chapaVer, pendingTx, cleanTxRef);
 
-        const topOk = String(chapaVer?.status || '').toLowerCase() === 'success';
-        const dataOk = String(vData?.status || '').toLowerCase() === 'success';
-        const verifiedAmt = Number(vData?.amount);
-        const expectedAmt = Number(pendingTx.amount);
-        const amountMatches = Number.isFinite(verifiedAmt) && verifiedAmt > 0 && Math.abs(verifiedAmt - expectedAmt) < 0.01;
-        const currencyMatches = String(vData?.currency || '').trim().toUpperCase() === 'ETB';
-        const refMatches = !vData?.tx_ref || String(vData.tx_ref) === String(pendingTx.id) || String(vData.tx_ref) === cleanTxRef;
-
-        if (topOk && dataOk && amountMatches && currencyMatches && refMatches) {
+        if (verified.ok) {
           const { completeDeposit } = require('../models/payments.service');
-          await completeDeposit(pendingTx.id, 'CHAPA', vData.reference || null);
+          await completeDeposit(pendingTx.id, 'CHAPA', verified.vData.reference || null);
         } else {
           console.warn('[CHAPA_RETURN] Verification check did not match PENDING row:', {
             txRef: cleanTxRef,
-            topOk,
-            dataOk,
-            amountMatches,
-            currencyMatches,
-            refMatches,
+            ...verified.checks,
           });
         }
       }
@@ -201,7 +201,7 @@ router.post('/deposit', auth, requireNotBanned, checkFeature('feature_deposits')
 
     // 1. Determine the return destination
     // After Chapa payment finishes, redirect to our chapa-return page which closes the popup and refreshes the main app
-    const backendUrl = (process.env.BACKEND_URL || (process.env.NODE_ENV === 'production' ? 'https://xogpt-production.up.railway.app' : `http://localhost:${process.env.PORT || 2000}`)).replace(/\/$/, '');
+    const backendUrl = (process.env.BACKEND_URL || (process.env.NODE_ENV === 'production' ? 'https://xo-backend-production-03f5aa90.up.railway.app' : `http://localhost:${process.env.PORT || 2000}`)).replace(/\/$/, '');
     const platformReturnUrl = req.isWeb
       ? `${backendUrl}/payments/chapa-return`
       : undefined; // Safer to pass undefined for mobile if no scheme is ready
@@ -271,11 +271,15 @@ router.post('/withdraw', auth, requireNotBanned, checkFeature('feature_withdrawa
       return res.status(400).json({ detail: `Minimum withdrawal is ${dynMin} ETB` });
     }
 
-    // Respect the user's provided payout destination; fallback to registered phone only if destination is null/undefined/empty
+    // Respect the user's provided payout destination; fallback to registered phone only if destination is empty
     const phone = req.user.phone_number || req.user.number || '';
     const destination = (payoutDestination && String(payoutDestination).trim() !== "")
-      ? payoutDestination
-      : (phone || '251911000000');
+      ? String(payoutDestination).trim()
+      : String(phone).trim();
+
+    if (!destination) {
+      return res.status(400).json({ detail: "Please provide a valid payout phone or account number." });
+    }
 
     const out = await requestWithdraw({
       userId,
@@ -319,18 +323,41 @@ router.get('/verify/:txRef', auth, async (req, res) => {
   try {
     const { verifyTx } = require('../models/Chapa');
     const { completeDeposit } = require('../models/payments.service');
-    const txRef = req.params.txRef;
+    const txRef = String(req.params.txRef || '').trim();
+    if (!txRef) return res.status(400).json({ detail: "txRef is required" });
 
-    // Verify via Chapa
+    // Confirm the transaction belongs to this user and is a Chapa deposit
+    const { rows } = await pool.query(
+      `SELECT id, amount, status
+       FROM wallet_transactions
+       WHERE user_id = $1
+         AND tx_type = 'DEPOSIT'
+         AND provider = 'CHAPA'
+         AND (id::text = $2 OR provider_ref::text = $2)
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [req.user.id, txRef]
+    );
+    const pendingTx = rows[0];
+    if (!pendingTx) {
+      return res.status(404).json({ ok: false, detail: "Deposit transaction not found" });
+    }
+    if (pendingTx.status === 'COMPLETED' || pendingTx.status === 'success') {
+      return res.json({ ok: true, status: 'ALREADY_COMPLETED' });
+    }
+    if (pendingTx.status !== 'PENDING') {
+      return res.json({ ok: false, status: pendingTx.status });
+    }
+
+    // Verify via Chapa and validate amount, currency, and tx_ref
     const chapaVer = await verifyTx(txRef);
+    const verified = isVerifiedChapaDeposit(chapaVer, pendingTx, txRef);
 
-    if (chapaVer?.status === 'success' && chapaVer?.data?.status === 'success') {
+    if (verified.ok) {
       try {
-        // If this succeeds, it was PENDING and is now COMPLETED
-        const out = await completeDeposit(txRef, "CHAPA");
+        const out = await completeDeposit(pendingTx.id, "CHAPA", verified.vData.reference || null);
         return res.json({ ok: true, status: 'COMPLETED', ...out });
       } catch (e) {
-        // If it throws "Deposit tx not found", it means it's already COMPLETED by a webhook
         if (e.message && e.message.includes('not found')) {
           return res.json({ ok: true, status: 'ALREADY_COMPLETED' });
         }
@@ -353,9 +380,9 @@ router.get('/verify-pending', auth, async (req, res) => {
 
     // Find up to 2 most recent pending deposits for this user within the last 24 hours
     const { rows } = await pool.query(
-      `SELECT id AS tx_id 
-         FROM wallet_transactions 
-         WHERE user_id = $1 AND tx_type = 'DEPOSIT' AND status = 'PENDING' AND created_at > now() - interval '24 hours'
+      `SELECT id, amount
+         FROM wallet_transactions
+         WHERE user_id = $1 AND tx_type = 'DEPOSIT' AND provider = 'CHAPA' AND status = 'PENDING' AND created_at > now() - interval '24 hours'
          ORDER BY created_at DESC LIMIT 2`,
       [req.user.id]
     );
@@ -363,18 +390,18 @@ router.get('/verify-pending', auth, async (req, res) => {
     let completedCount = 0;
     for (const row of rows) {
       try {
-        // Query Chapa to see if it actually succeeded
-        const chapaVer = await verifyTx(row.tx_id);
-        if (chapaVer?.status === 'success' && chapaVer?.data?.status === 'success') {
+        const chapaVer = await verifyTx(row.id);
+        const verified = isVerifiedChapaDeposit(chapaVer, row, row.id);
+        if (verified.ok) {
           try {
-            await completeDeposit(row.tx_id, "CHAPA");
+            await completeDeposit(row.id, "CHAPA", verified.vData.reference || null);
             completedCount++;
           } catch (e) { } // Ignore if already completed concurrently
         }
         // Small delay between verify requests to prevent 429
         await new Promise((r) => setTimeout(r, 600));
       } catch (e) {
-        console.error(`[VERIFY PENDING] Error verifying tx ${row.tx_id}`);
+        console.error(`[VERIFY PENDING] Error verifying tx ${row.id}`);
       }
     }
 
