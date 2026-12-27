@@ -2945,6 +2945,8 @@ function setupGameSocket(io) {
         const decoded = verifyToken(token);
         const userId = decoded.sub || decoded.id;
         socket.data = { ...(socket.data || {}), userId };
+        rememberUser(userId);
+        rememberUserSocket(socket, userId);
 
         const rematchBan = await getUserBanState(userId);
         if (rematchBan.banned) {
@@ -2993,6 +2995,8 @@ function setupGameSocket(io) {
         const decoded = verifyToken(token);
         const userId = decoded.sub || decoded.id;
         socket.data = { ...(socket.data || {}), userId };
+        rememberUser(userId);
+        rememberUserSocket(socket, userId);
 
         const rematchBan = await getUserBanState(userId);
         if (rematchBan.banned) {
@@ -3030,12 +3034,20 @@ function setupGameSocket(io) {
           }
           if (msg.includes("INSUFFICIENT_BALANCE")) {
             // Let each side know their own status
+            emitToUser(io, userId, "rematch_result", { accepted: true, error: "Insufficient balance for rematch" });
+            emitToUser(io, opponentId, "rematch_result", { accepted: true, error: "Opponent has insufficient balance" });
             emitToUser(io, userId, "error", { code: "INSUFFICIENT_BALANCE", message: "Insufficient balance for rematch" });
             emitToUser(io, opponentId, "error", { code: "INSUFFICIENT_BALANCE", message: "Opponent has insufficient balance" });
             return ack?.({ ok: false, error: "Insufficient balance" });
           }
+          if (msg.includes("ALREADY_IN_GAME") || msg.includes("BUSY")) {
+            emitToUser(io, userId, "rematch_result", { accepted: true, error: "Player is already in another match" });
+            emitToUser(io, opponentId, "rematch_result", { accepted: true, error: "Player is already in another match" });
+            return ack?.({ ok: false, error: "Player is already in another match" });
+          }
           // Unknown failure
-          emitToUser(io, opponentId, "rematch_result", { accepted: true, error: "Failed to start" });
+          emitToUser(io, userId, "rematch_result", { accepted: true, error: "Failed to start rematch" });
+          emitToUser(io, opponentId, "rematch_result", { accepted: true, error: "Failed to start rematch" });
           ack?.({ ok: false, error: "Failed to start rematch" });
         }
       } catch (e) {
