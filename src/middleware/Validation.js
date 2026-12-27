@@ -49,7 +49,7 @@ const schemas = {
     display_name: z.string().max(40).regex(/^[\p{L}\p{N} ._\-'()]*$/u, 'Display name contains invalid characters').optional(),
     avatar: z.string().max(2048).optional().nullable(),
     age: z.coerce.number().int().min(18, 'You must be at least 18 years old').max(120, 'Invalid age').optional(),
-    gender: z.enum(['male', 'female', 'other']).optional()
+    gender: z.enum(['male', 'female']).optional()
   })
 };
 

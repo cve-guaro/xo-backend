@@ -176,10 +176,9 @@ router.patch(
       const isCompletingNewProfile = !existingUser.username || !existingUser.display_name || Boolean(existingUser.new_user);
 
       if (isCompletingNewProfile) {
-        const nextAge = age !== undefined ? age : existingMeta.age;
         const nextGender = gender !== undefined ? gender : existingMeta.gender;
-        if (!nextAge || !nextGender) {
-          return res.status(400).json({ message: "Age (18+) and gender are required to complete your profile" });
+        if (!nextGender) {
+          return res.status(400).json({ message: "Gender is required to complete your profile" });
         }
       }
 
