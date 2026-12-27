@@ -6,7 +6,7 @@
 // ────────────────────────────────────────────────────────────────────────────
 const { v4: uuidv4 } = require("uuid");
 const { pool } = require("../db/index");
-const { getUserActiveGame, isUserInCurrentSpinRound } = require("./activeGameService");
+const { getUserActiveGame, getUsersActiveGamesBatch, isUserInCurrentSpinRound } = require("./activeGameService");
 
 const MAX_REJECTIONS_PER_ROUND = 3;
 
@@ -126,9 +126,9 @@ function getFriendRequestStatusForPair(viewerId, otherId, roundId = null) {
   return "none";
 }
 
-async function enrichUserWithSpinStatus(viewerId, userObj, options = {}) {
+async function enrichUserWithSpinStatus(viewerId, userObj, options = {}, preloadedActive = null) {
   const roundId = options?.roundId ? String(options.roundId) : null;
-  const active = await getUserActiveGame(userObj.id);
+  const active = preloadedActive || await getUserActiveGame(userObj.id);
   const inCurrentRound = Boolean(roundId && isUserInCurrentSpinRound(userObj.id, roundId));
   const inviteRejections = roundId ? getSpinInviteRejectionCount(roundId, viewerId, userObj.id) : 0;
   const friendRejections = roundId ? getSpinFriendRejectionCount(roundId, viewerId, userObj.id) : 0;
@@ -189,7 +189,10 @@ async function getFriendsList(userId, isOnlineFn, options = {}) {
       };
     });
 
-    return await Promise.all(baseList.map((u) => enrichUserWithSpinStatus(userId, u, options)));
+    const activeMap = await getUsersActiveGamesBatch(baseList.map((u) => u.id));
+    return await Promise.all(
+      baseList.map((u) => enrichUserWithSpinStatus(userId, u, options, activeMap.get(String(u.id)) || { inGame: false }))
+    );
   } catch (err) {
     console.error("[FRIEND_SERVICE] getFriendsList error:", err.message);
     return [];
@@ -246,7 +249,48 @@ async function searchUsersForFriendship(userId, queryText, isOnlineFn, options =
   if (!userId) return [];
   const cleanQ = String(queryText || "").trim();
   if (!cleanQ) {
-    return getFriendsList(userId, isOnlineFn, options);
+    if (!options?.includeOnline) {
+      return getFriendsList(userId, isOnlineFn, options);
+    }
+    try {
+      const { rows: suggestRows } = await pool.query(
+        `SELECT
+           u.id,
+           u.username,
+           u.display_name,
+           u.avatar,
+           EXISTS (
+             SELECT 1 FROM user_friends uf
+             WHERE uf.user_id = $1 AND uf.friend_id = u.id
+           ) AS is_friend,
+           EXISTS (
+             SELECT 1 FROM user_friends uf2
+             WHERE uf2.user_id = u.id AND uf2.friend_id = $1
+           ) AS is_follower
+         FROM users u
+         WHERE u.id != $1
+           AND u.username IS NOT NULL
+         ORDER BY is_friend DESC, is_follower DESC, u.last_login_at DESC NULLS LAST, u.created_at DESC
+         LIMIT 25`,
+        [userId]
+      );
+      const list = suggestRows.map((r) => ({
+        id: r.id,
+        username: r.username,
+        display_name: r.display_name || r.username,
+        avatar: r.avatar,
+        is_friend: Boolean(r.is_friend),
+        is_follower: Boolean(r.is_follower),
+        is_online: isOnlineFn ? Boolean(isOnlineFn(r.id)) : false,
+      }));
+      const activeMap = await getUsersActiveGamesBatch(list.map((u) => u.id));
+      return await Promise.all(
+        list.map((u) => enrichUserWithSpinStatus(userId, u, options, activeMap.get(String(u.id)) || { inGame: false }))
+      );
+    } catch (err) {
+      console.error("[FRIEND_SERVICE] empty-query suggestions error:", err.message);
+      return getFriendsList(userId, isOnlineFn, options);
+    }
   }
 
   try {
@@ -289,7 +333,10 @@ async function searchUsersForFriendship(userId, queryText, isOnlineFn, options =
       };
     });
 
-    return await Promise.all(baseList.map((u) => enrichUserWithSpinStatus(userId, u, options)));
+    const activeMap = await getUsersActiveGamesBatch(baseList.map((u) => u.id));
+    return await Promise.all(
+      baseList.map((u) => enrichUserWithSpinStatus(userId, u, options, activeMap.get(String(u.id)) || { inGame: false }))
+    );
   } catch (err) {
     console.error("[FRIEND_SERVICE] searchUsersForFriendship error:", err.message);
     return [];

@@ -211,8 +211,98 @@ async function getUserActiveGame(userId) {
   return { inGame: false };
 }
 
+/**
+ * Batch active-game check for a list of users using a single Redis mget for XO fallback
+ * (avoids N+1 Redis round trips in friend lists and search).
+ */
+async function getUsersActiveGamesBatch(userIds) {
+  const map = new Map();
+  const ids = Array.from(new Set((userIds || []).filter(Boolean).map(String)));
+  if (ids.length === 0) return map;
+
+  const needRedis = [];
+  for (const uid of ids) {
+    const spinRound = getSpinRoundForUser(uid);
+    if (spinRound) {
+      map.set(uid, { inGame: true, gameType: "spin", roomId: String(spinRound.id), status: spinRound.status });
+      continue;
+    }
+
+    const rawRoomOrBool = typeof RPSRoomManager.getPlayerRoomId === "function"
+      ? RPSRoomManager.getPlayerRoomId(uid)
+      : (typeof RPSRoomManager.isPlayerInGame === "function" ? RPSRoomManager.isPlayerInGame(uid) : null);
+    const resolvedRpsRoomId = typeof rawRoomOrBool === "string" ? rawRoomOrBool : null;
+    const inRps = Boolean(resolvedRpsRoomId) || Boolean(
+      typeof RPSRoomManager.isPlayerInGame === "function" && RPSRoomManager.isPlayerInGame(uid)
+    );
+    if (inRps) {
+      const rpsGame = resolvedRpsRoomId && typeof RPSRoomManager.getRoom === "function"
+        ? RPSRoomManager.getRoom(resolvedRpsRoomId)
+        : null;
+      map.set(uid, {
+        inGame: true,
+        gameType: "rps",
+        ...(resolvedRpsRoomId ? { roomId: resolvedRpsRoomId } : {}),
+        status: rpsGame?.status || (resolvedRpsRoomId ? "active" : "queued"),
+      });
+      continue;
+    }
+
+    const xoGame = getXOActiveGameForUser(uid);
+    if (xoGame) {
+      map.set(uid, { inGame: true, gameType: "xo", roomId: String(xoGame.id), status: xoGame.status || "live" });
+      continue;
+    }
+
+    needRedis.push(uid);
+  }
+
+  if (needRedis.length > 0) {
+    let values = [];
+    try {
+      if (typeof providers.getRedisInGame === "function") {
+        values = await Promise.all(needRedis.map((uid) => Promise.resolve(providers.getRedisInGame(uid)).catch(() => null)));
+      } else if (typeof db.redis?.mget === "function") {
+        const res = await db.redis.mget(...needRedis.map((uid) => `in_game:${uid}`));
+        values = Array.isArray(res) ? res : [];
+      }
+    } catch {
+      values = [];
+    }
+
+    for (let i = 0; i < needRedis.length; i++) {
+      const uid = needRedis[i];
+      const redisVal = values[i];
+      if (!redisVal) {
+        map.set(uid, { inGame: false });
+        continue;
+      }
+      const valStr = String(redisVal);
+      if (valStr === "rps" || valStr.startsWith("rps_")) {
+        if (valStr.startsWith("rps_") && typeof RPSRoomManager.getRoom === "function") {
+          const room = RPSRoomManager.getRoom(valStr);
+          if (room && !room.finished && (String(room.player1Id) === uid || String(room.player2Id) === uid)) {
+            map.set(uid, { inGame: true, gameType: "rps", roomId: valStr, status: room.status || "active" });
+            continue;
+          }
+        }
+        map.set(uid, { inGame: false });
+        continue;
+      }
+      if (valStr === "spin" || valStr.startsWith("spin_")) {
+        map.set(uid, { inGame: false });
+        continue;
+      }
+      map.set(uid, { inGame: true, gameType: "xo", roomId: valStr, status: "active" });
+    }
+  }
+
+  return map;
+}
+
 module.exports = {
   getUserActiveGame,
+  getUsersActiveGamesBatch,
   isUserInCurrentSpinRound,
   registerActiveGameProviders,
 };
