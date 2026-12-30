@@ -137,7 +137,8 @@ function createRealHouseScheduler(round, options = {}) {
           item.fired = true;
           const botStake = 10 + Math.floor(Math.random() * 6) * 5; // 10, 15, 20, 25, 30, 35 ETB
           const botId = `bot_rail_${round.id}_w${item.window}_${Date.now()}`;
-          const botUsername = `XO_Player_${item.window}`;
+          const botFallbackNames = ["Dawit_G", "Selam_B", "Yonas94", "Hana_M"];
+          const botUsername = botFallbackNames[(item.window - 1) % botFallbackNames.length];
 
           const botPlayer = {
             userId: botId,

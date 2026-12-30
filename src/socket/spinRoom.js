@@ -26,6 +26,7 @@ const {
 } = require("../services/friendService");
 
 const LOG_PREFIX = "[SPIN_ROOM]";
+const MAX_SPIN_STAKE = 1000;
 const JWT_SECRET = process.env.JWT_SECRET;
 const INACTIVE_SPIN_STATUSES = new Set(["resolved", "paid", "cancelled"]);
 
@@ -600,12 +601,12 @@ async function finalizeSpinRematch(io, originalRoundId) {
   // Start bot fill scheduler for remaining seats in 5_PLAYER mode if needed
   const fivepBotsEnabled = await getGlobalSetting(SETTING_KEYS.SPIN_5P_BOTS_ENABLED, true);
   if (fivepBotsEnabled && newRound.status === "waiting" && newRound.players.length < newRound.maxPlayers) {
-    // 5-20s random per bot, 20s gap between each
+    // Slower staggered delays so real players can join first
     const botDelays = [
-      5000 + Math.random() * 15000,    // Bot 1: 5-20s
-      25000 + Math.random() * 15000,   // Bot 2: 25-40s
-      45000 + Math.random() * 15000,   // Bot 3: 45-60s
-      65000 + Math.random() * 15000,   // Bot 4: 65-80s
+      12000 + Math.random() * 6000,   // Bot 1: 12-18s
+      26000 + Math.random() * 10000,  // Bot 2: 26-36s
+      44000 + Math.random() * 12000,  // Bot 3: 44-56s
+      62000 + Math.random() * 14000,  // Bot 4: 62-76s
     ];
 
     newRound.botCancelFn = scheduleBotFill({
@@ -1101,6 +1102,18 @@ function setupSpinSocket(io) {
           }
         }
 
+        // Enforce hard 1,000 ETB maximum joining stake server-side
+        const requestedStake = Number(stake || 0);
+        if (isNaN(requestedStake) || requestedStake <= 0 || requestedStake > MAX_SPIN_STAKE) {
+          return ack?.({
+            ok: false,
+            error: requestedStake > MAX_SPIN_STAKE ? "STAKE_LIMIT_EXCEEDED" : "INVALID_STAKE",
+            message: requestedStake > MAX_SPIN_STAKE
+              ? `Maximum spin stake is ${MAX_SPIN_STAKE} ETB.`
+              : "Invalid stake amount.",
+          });
+        }
+
         // Join socket room
         socket.join(`spin:${round.id}`);
         socket.data = { ...(socket.data || {}), spinRoundId: round.id, userId };
@@ -1111,7 +1124,7 @@ function setupSpinSocket(io) {
           username: user.username || "Player",
           isBot: false,
           avatar: user.avatar || null,
-          stake: Number(stake || 0),
+          stake: requestedStake,
         });
 
         // Manage bot scheduling
@@ -1178,13 +1191,13 @@ function setupSpinSocket(io) {
                 startCountdown(io, round);
               }
             } else if (fivepBotsEnabled && !round.botCancelFn && round.status === "waiting") {
-              // Stagger bots to fill empty seats smoothly (approx 2.5s - 10s)
+              // Slow staggered bot joins so real players get plenty of time to enter first
               const needed = round.maxPlayers - round.players.length;
               const botDelays = [
-                2500 + Math.random() * 2000,   // Bot 1: ~2.5 - 4.5s
-                5000 + Math.random() * 2000,   // Bot 2: ~5 - 7s
-                7500 + Math.random() * 2000,   // Bot 3: ~7.5 - 9.5s
-                10000 + Math.random() * 2000,  // Bot 4: ~10 - 12s
+                12000 + Math.random() * 6000,   // Bot 1: 12-18s
+                26000 + Math.random() * 10000,  // Bot 2: 26-36s
+                44000 + Math.random() * 12000,  // Bot 3: 44-56s
+                62000 + Math.random() * 14000,  // Bot 4: 62-76s
               ];
               round.botCancelFn = scheduleBotFill({
                 maxBots: needed,
@@ -1268,6 +1281,15 @@ function setupSpinSocket(io) {
         // Find the player in round.players
         const player = round.players.find(p => p.userId === userId);
         if (!player) return ack?.({ ok: false, error: "PLAYER_NOT_IN_ROUND" });
+
+        // Enforce hard 1,000 ETB total stake cap per player per round
+        if (Number(player.stake || 0) + stakeAdd > MAX_SPIN_STAKE) {
+          return ack?.({
+            ok: false,
+            error: "STAKE_LIMIT_EXCEEDED",
+            message: `Maximum total stake in Spin is ${MAX_SPIN_STAKE} ETB.`,
+          });
+        }
 
         // Debit the additional wager
         const { pool: pgPool } = require("../db/index");
