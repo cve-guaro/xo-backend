@@ -199,22 +199,104 @@ function lockChoice(game, playerId, choice) {
 
 /**
  * handleTimeout(game) → events
- * Called when the choose timer expires. Any player who hasn't locked
- * gets a random choice (penalty for not choosing).
+ * Called when the choose timer expires.
+ * A player who did not choose automatically loses the round (no random move).
  */
 function handleTimeout(game) {
   if (game.phase !== PHASES.CHOOSE) return [];
 
-  if (!game.p1Locked) {
-    game.choiceP1 = CHOICES[Math.floor(Math.random() * 3)];
-    game.p1Locked = true;
-  }
-  if (!game.p2Locked) {
-    game.choiceP2 = CHOICES[Math.floor(Math.random() * 3)];
-    game.p2Locked = true;
+  const p1Missed = !game.p1Locked;
+  const p2Missed = !game.p2Locked;
+
+  if (!p1Missed && !p2Missed) {
+    return resolveRound(game);
   }
 
-  return resolveRound(game);
+  let result = 'draw';
+  let roundWinner = null;
+  let noChoiceSide = 'both';
+  let reason = 'both_no_choice';
+
+  if (p1Missed && !p2Missed) {
+    result = 'lose';
+    roundWinner = game.player2Id;
+    game.scoreP2++;
+    noChoiceSide = 'p1';
+    reason = 'opponent_no_choice';
+  } else if (!p1Missed && p2Missed) {
+    result = 'win';
+    roundWinner = game.player1Id;
+    game.scoreP1++;
+    noChoiceSide = 'p2';
+    reason = 'opponent_no_choice';
+  }
+
+  game.phase = PHASES.LOCKED;
+
+  const roundData = {
+    round: game.currentRound,
+    choiceP1: p1Missed ? null : game.choiceP1,
+    choiceP2: p2Missed ? null : game.choiceP2,
+    result,
+    winner: roundWinner,
+    noChoiceSide,
+    reason,
+  };
+  game.rounds.push(roundData);
+
+  const events = [
+    {
+      type: 'phase_change',
+      phase: PHASES.REVEAL,
+      duration: TIMINGS.SHAKE_MS,
+      noChoiceSide,
+      reason,
+    },
+    {
+      type: 'round_reveal',
+      round: game.currentRound,
+      choiceP1: roundData.choiceP1,
+      choiceP2: roundData.choiceP2,
+      result,
+      roundWinner,
+      noChoiceSide,
+      reason,
+      scoreP1: game.scoreP1,
+      scoreP2: game.scoreP2,
+    },
+  ];
+
+  if (game.scoreP1 >= game.winsNeeded || game.scoreP2 >= game.winsNeeded) {
+    const winnerId = game.scoreP1 >= game.winsNeeded ? game.player1Id : game.player2Id;
+    const loserId = winnerId === game.player1Id ? game.player2Id : game.player1Id;
+    game.winnerId = winnerId;
+    game.loserId = loserId;
+    game.finished = true;
+    game.finishedAt = Date.now();
+    game.status = STATUSES.COMPLETED;
+    game.phase = PHASES.FINAL;
+
+    events.push({
+      type: 'match_result',
+      winnerId,
+      loserId,
+      scoreP1: game.scoreP1,
+      scoreP2: game.scoreP2,
+      prizeAmount: game.prizeAmount,
+      feeAmount: game.feeAmount,
+      rounds: game.rounds,
+      reason,
+    });
+  } else {
+    events.push({
+      type: 'phase_change',
+      phase: PHASES.ROUND_RESULT,
+      duration: TIMINGS.ROUND_RESULT_MS,
+      nextRound: game.currentRound + 1,
+    });
+  }
+
+  return events;
 }
 
 /**

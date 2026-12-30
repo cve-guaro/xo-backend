@@ -436,13 +436,19 @@ function drivePhase(io, game) {
 
     case PHASES.LOCKED:
     case PHASES.REVEAL: {
-      // Reveal phase: show choices after shake animation
+      const latestRound = game.rounds[game.rounds.length - 1];
+      const noChoiceSide = latestRound?.noChoiceSide || null;
+      const reason = latestRound?.reason || null;
+      // Shorter wait if a player did not choose (their hand stays still)
+      const revealDelay = noChoiceSide ? 1200 : TIMINGS.SHAKE_MS;
+
       emitToRoom(io, game, 'rps:phase_change', {
         phase: PHASES.REVEAL,
-        duration: TIMINGS.SHAKE_MS,
+        duration: revealDelay,
+        noChoiceSide,
+        reason,
       });
-      // After shake, send the actual round reveal
-      setRoomTimer(roomId, 'shake', TIMINGS.SHAKE_MS, () => {
+      setRoomTimer(roomId, 'shake', revealDelay, () => {
         const lastRound = game.rounds[game.rounds.length - 1];
         emitToRoom(io, game, 'rps:round_reveal', {
           round: lastRound.round,
@@ -450,6 +456,8 @@ function drivePhase(io, game) {
           choiceP2: lastRound.choiceP2,
           result: lastRound.result,
           roundWinner: lastRound.winner,
+          noChoiceSide: lastRound.noChoiceSide || null,
+          reason: lastRound.reason || null,
           scoreP1: game.scoreP1,
           scoreP2: game.scoreP2,
         });
