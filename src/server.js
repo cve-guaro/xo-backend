@@ -1122,6 +1122,23 @@ async function runMigrations() {
 // ─── CENTRALIZED SECURITY ERROR HANDLER ───────────────────────────────────────
 // Absolutely prevents stack trace or architectural leakage on uncaught crashes
 app.use((err, req, res, next) => {
+  // Ignore harmless client-aborted HTTP requests (user closed tab / navigated mid-upload)
+  if (
+    err?.type === 'request.aborted' ||
+    err?.code === 'ECONNABORTED' ||
+    err?.message === 'request aborted' ||
+    req?.aborted
+  ) {
+    if (!res.headersSent) {
+      return res.status(499).end();
+    }
+    return;
+  }
+
+  if (res.headersSent) {
+    return next(err);
+  }
+
   const { logAnomaly } = require('./middleware/AnomalyMonitor');
   console.error('[FATAL CORE ERROR]', err?.message, err?.stack || err);
 

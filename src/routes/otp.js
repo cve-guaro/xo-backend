@@ -206,7 +206,11 @@ router.post('/request-otp', async (req, res) => {
     // ── Send SMS: Send real SMS whenever GEEZ_SMS_TOKEN is set ──
     const hasGeezToken = GEEZ_SMS_TOKEN && GEEZ_SMS_TOKEN.length >= 10;
     if (hasGeezToken) {
-      const smsResult = await sendGeezSMS({ userId, phone: number, message: `your OTP is: ${code}` });
+      const smsResult = await sendGeezSMS({
+        userId,
+        phone: number,
+        message: `Your XO Ethiopia verification code is ${code}. Please use this code to verify your account. If you did not request this, please ignore this message.`,
+      });
       if (!smsResult.success) {
         console.error('[REQUEST_OTP] SMS delivery failed', { number, error: smsResult.error });
 
